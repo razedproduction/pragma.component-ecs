@@ -142,7 +142,7 @@ Requested by pragma.component-runtime (its `docs/integration.md` §2.1). All add
 release. E1 blocks the runtime's M1 and so the whole editor-first plan (pragma.engine
 `docs/roadmap.md`, stage E0); it goes first.
 
-- [ ] **E1** (issue #14): a schedule option that turns off the automatic event update at the
+- [x] **E1** (issue #14): a schedule option that turns off the automatic event update at the
       sync point; `World::update_events` updating every event type once — **first, blocks E0**
 - [ ] **E2** (issue #15): `Schedule::set_enabled(name, bool)`: a disabled system stays in the
       graph as a no-op and keeps its state (the editor pauses single modules with it)

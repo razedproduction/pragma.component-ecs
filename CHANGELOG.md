@@ -4,6 +4,18 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- `ScheduleBuilder::manual_event_update` and `World::update_events` (E1, issue #14, DECISIONS
+  #45): a schedule built with the option still publishes its writers' events at the sync point,
+  in registration order, and still creates `Events<T>` for its event types, but no longer
+  updates them; `World::update_events` updates every event type of the world once, in the order
+  the world first saw them, without allocating. A frame loop of phases and a fixed step that
+  runs 0..k times calls it once per frame, so events written in fixed steps are no longer
+  dropped before the later phases read them. The default schedule behaves as before.
+  `World::send_event` and a schedule's first run can now also fail with `OutOfMemory` when the
+  world's list of event types cannot grow.
+
 ## [1.0.2] - 2026-10-16
 
 A patch release: no change to the public API (DECISIONS #41–#44).

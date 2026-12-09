@@ -41,7 +41,10 @@ impl<T: Send + Sync + 'static> Event for T {}
 /// sent during the frame are appended in system registration order. Every event has a running
 /// id, so a reader that keeps an [`EventCursor`] sees every event once, as long as it reads at
 /// least once every two updates. The schedule creates the resource for every event type its
-/// systems use; [`World::send_event`] creates it on the first event.
+/// systems use; [`World::send_event`] creates it on the first event. A schedule built with
+/// [`manual_event_update`](crate::ScheduleBuilder::manual_event_update) only appends: the owner
+/// of the frame loop then updates every event type once per frame with
+/// [`World::update_events`] (DECISIONS #45).
 ///
 /// ```
 /// use pragma_ecs::{EventCursor, Events};
@@ -67,6 +70,9 @@ pub struct Events<T> {
     /// The events since the last update; ids follow `previous`.
     current: Vec<T>,
     start: u64,
+    /// The world whose event-type list holds `T` ([`World::update_events`]), so that listing
+    /// is a comparison once the type is known (DECISIONS #45).
+    registered: Option<u64>,
 }
 
 impl<T> Default for Events<T> {
@@ -75,6 +81,7 @@ impl<T> Default for Events<T> {
             previous: Vec::new(),
             current: Vec::new(),
             start: 0,
+            registered: None,
         }
     }
 }
@@ -97,6 +104,7 @@ impl<T> Events<T> {
             previous: Vec::new(),
             current: Vec::new(),
             start: 0,
+            registered: None,
         }
     }
 
@@ -171,6 +179,16 @@ impl<T> Events<T> {
         EventIter {
             inner: previous.iter().chain(current.iter()),
         }
+    }
+
+    /// Whether the event-type list of world `world` holds `T`.
+    pub(crate) fn registered_in(&self, world: u64) -> bool {
+        self.registered == Some(world)
+    }
+
+    /// Records that the event-type list of world `world` holds `T`.
+    pub(crate) fn set_registered(&mut self, world: u64) {
+        self.registered = Some(world);
     }
 
     /// Appends every event of `sent`, which is left empty (its capacity kept).
@@ -277,11 +295,12 @@ impl<T> EventIter<'_, T> {
     }
 }
 
-/// How the schedule creates and updates the [`Events<T>`] of one event type (DECISIONS #26).
+/// How the schedule and the world create and update the [`Events<T>`] of one event type
+/// (DECISIONS #26, #45).
 #[derive(Clone, Copy)]
 pub(crate) struct EventType {
     pub(crate) ty: TypeId,
-    ensure: fn(&mut World),
+    ensure: fn(&mut World) -> Result<(), EcsError>,
     update: fn(&mut World),
 }
 
@@ -302,9 +321,14 @@ impl EventType {
         }
     }
 
-    /// Inserts an empty `Events<T>` if the world has none.
-    pub(crate) fn ensure(&self, world: &mut World) {
-        (self.ensure)(world);
+    /// Inserts an empty `Events<T>` if the world has none and lists `T` among the world's event
+    /// types.
+    ///
+    /// # Errors
+    ///
+    /// [`EcsError::OutOfMemory`] if the world's event-type list cannot grow.
+    pub(crate) fn ensure(&self, world: &mut World) -> Result<(), EcsError> {
+        (self.ensure)(world)
     }
 
     /// Updates the world's `Events<T>`.
@@ -313,10 +337,8 @@ impl EventType {
     }
 }
 
-fn ensure<T: Event>(world: &mut World) {
-    if !world.contains_resource::<Events<T>>() {
-        world.insert_resource(Events::<T>::new());
-    }
+fn ensure<T: Event>(world: &mut World) -> Result<(), EcsError> {
+    world.ensure_events::<T>()
 }
 
 fn update<T: Event>(world: &mut World) {
@@ -432,7 +454,7 @@ impl<T: Event> SystemParam for EventWriter<'_, T> {
     }
 
     fn apply(state: &mut Self::State, world: &mut World) -> Result<(), EcsError> {
-        ensure::<T>(world);
+        ensure::<T>(world)?;
         let result = match world.resource_mut::<Events<T>>() {
             Some(events) => events.publish(state),
             None => Ok(()),

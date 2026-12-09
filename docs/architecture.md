@@ -247,6 +247,13 @@ fn mourn(mut deaths: EventReader<Death>) { for death in deaths.read() { /* next 
   reads `Events<T>` (a resource read, it conflicts only with `ResMut<Events<T>>`) from a cursor
   in its system's state. Readers see the events from the next frame on, each once; the schedule
   creates `Events<T>` for every event type its systems use.
+- **Manual event update** (1.1.0, DECISIONS #45). A frame loop of several schedules (phases, a
+  fixed step run 0..k times) builds them with `ScheduleBuilder::manual_event_update`: their sync
+  points publish but do not update, and the loop calls `World::update_events` once per frame.
+  The world lists its event types (every type a schedule used on it, a writer published into or
+  `send_event` sent), in the order first seen, so the update is deterministic and does not
+  allocate; an event then lives for the frame it was published in and the next, however many
+  schedules ran.
 
 ### Change detection (M4, DECISIONS #27, #28)
 

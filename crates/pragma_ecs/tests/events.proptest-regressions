@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e98152348a021d0997b8cd7d3db0d12029f0dfc53cbbb48b3c1ce9a115abf27e # shrinks to writers = [], readers = [[false]], steps = [Send(0), Frame, Update], manual = true
+cc 2e40c3c332641cc3bc432421b28e554147e9711e55e83d88a391cb67fb0d2495 # shrinks to phases = [Phase { writers: [[[0]]], readers: 0 }], frames = [2]
+cc c1bc7e2d6f620b86e705b8a501eb15ff154a1c2e5b20d1a0d4203b0a86ffc731 # shrinks to data = [63, 6, 202, 112, 59, 116, 163, 32, 245, 35, 51, 122, 99, 99, 63, 109, 5, 155, 104, 104, 196, 145, 137, 98, 150, 117, 192, 33, 94, 145, 130, 39, 216, 204, 234, 177, 102]

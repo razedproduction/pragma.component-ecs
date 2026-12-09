@@ -152,6 +152,8 @@ pub struct ScheduleBuilder {
     lenders: Vec<Lender>,
     /// One per event type some system writes or reads, in registration order.
     events: Vec<EventType>,
+    /// Whether the sync point updates `events` (DECISIONS #24, #45).
+    update_events: bool,
 }
 
 impl fmt::Debug for ScheduleBuilder {
@@ -188,6 +190,49 @@ impl ScheduleBuilder {
     pub fn ordered(self) -> Self {
         Self {
             graph: self.graph.ordered(),
+            ..self
+        }
+    }
+
+    /// The sync point does not update the event types the systems use (DECISIONS #45): it still
+    /// publishes the events the writers sent, in registration order (DECISIONS #24), and the
+    /// schedule still creates `Events<T>` for every event type it uses, but dropping old events
+    /// is left to [`World::update_events`].
+    ///
+    /// For a frame loop that runs several schedules per frame, such as phases and a fixed step
+    /// that runs 0..k times: with the default automatic update an event's lifetime is two runs
+    /// of the schedules that use its type, so it depends on how many of them ran. Build every
+    /// schedule of the loop with this option and call [`World::update_events`] once per frame;
+    /// every reader then sees every event once, in the frame it was published or the next.
+    ///
+    /// ```
+    /// use pragma_core::prelude::{PoolConfig, ThreadPool};
+    /// use pragma_ecs::{EcsError, EventWriter, Events, Schedule, World};
+    ///
+    /// struct Tick;
+    ///
+    /// let mut builder = Schedule::builder().manual_event_update();
+    /// builder.add_system("tick", |mut ticks: EventWriter<Tick>| -> Result<(), EcsError> {
+    ///     ticks.send(Tick)
+    /// })?;
+    /// let mut fixed_step = builder.build()?;
+    ///
+    /// let mut world = World::new();
+    /// let pool = ThreadPool::new(PoolConfig::default().with_workers(1))?;
+    /// for _ in 0..4 {
+    ///     fixed_step.run(&mut world, &pool)?;
+    /// }
+    /// let kept = |world: &World| world.resource::<Events<Tick>>().map(|e| e.len());
+    /// assert_eq!(kept(&world), Some(4)); // nothing was dropped between the runs
+    /// world.update_events();
+    /// assert_eq!(kept(&world), Some(4)); // kept for one more frame
+    /// world.update_events();
+    /// assert_eq!(kept(&world), Some(0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn manual_event_update(self) -> Self {
+        Self {
+            update_events: false,
             ..self
         }
     }
@@ -319,6 +364,7 @@ impl ScheduleBuilder {
             systems,
             lenders,
             events,
+            update_events,
         } = self;
         let graph = graph.build().map_err(|error| map_error(error, &systems))?;
         // A system's tick in a frame follows the stable topological order, which every pair of
@@ -333,6 +379,7 @@ impl ScheduleBuilder {
             systems,
             lenders,
             events,
+            update_events,
         })
     }
 }
@@ -392,6 +439,8 @@ pub struct Schedule {
     systems: Vec<SystemInfo>,
     lenders: Vec<Lender>,
     events: Vec<EventType>,
+    /// Whether the sync point updates `events`; see [`ScheduleBuilder::manual_event_update`].
+    update_events: bool,
 }
 
 impl fmt::Debug for Schedule {
@@ -411,6 +460,7 @@ impl Schedule {
             systems: Vec::new(),
             lenders: Vec::new(),
             events: Vec::new(),
+            update_events: true,
         }
     }
 
@@ -476,8 +526,10 @@ impl Schedule {
     ///
     /// The columns of every component type a system uses are lent to the frame graph and
     /// returned afterwards, also after a failed frame (DECISIONS #18). At the sync point the
-    /// event types the systems use are updated, then the commands and events every system
-    /// deferred are applied, system after system in registration order (DECISIONS #24). Call it
+    /// event types the systems use are updated (unless the schedule was built with
+    /// [`manual_event_update`](ScheduleBuilder::manual_event_update)), then the commands and
+    /// events every system deferred are applied, system after system in registration order
+    /// (DECISIONS #24, #45). Call it
     /// from a thread outside the pool (the main loop): that thread runs systems too. See the
     /// [`Schedule`] example and, for a whole frame loop, "Integrating into an engine" in the
     /// crate docs.
@@ -491,7 +543,8 @@ impl Schedule {
     /// registered first is returned, and only that system's deferred commands are discarded.
     /// [`EcsError::CommandFailed`] if applying deferred commands or events failed (the rest is
     /// discarded, DECISIONS #25). A pool failure is [`EcsError::Job`];
-    /// [`EcsError::OutOfMemory`] if the lending slots cannot grow (nothing ran). The schedule and
+    /// [`EcsError::OutOfMemory`] if the lending slots or the world's list of event types cannot
+    /// grow (nothing ran). The schedule and
     /// the world stay usable after any error.
     pub fn run(&mut self, world: &mut World, pool: &ThreadPool) -> Result<(), EcsError> {
         for system in &self.systems {
@@ -506,7 +559,7 @@ impl Schedule {
             world.resources_mut().insert(WorldSlot(World::new()));
         }
         for event in &self.events {
-            event.ensure(world);
+            event.ensure(world)?;
         }
         for lender in &self.lenders {
             lender.prepare(world)?;
@@ -535,12 +588,14 @@ impl Schedule {
         applied
     }
 
-    /// The sync point (DECISIONS #24, #25): updates the event types, then applies the deferred
-    /// buffers of the systems that completed, in registration order. After a failure the rest
-    /// is discarded.
+    /// The sync point (DECISIONS #24, #25): updates the event types (unless the update is
+    /// manual, #45), then applies the deferred buffers of the systems that completed, in
+    /// registration order. After a failure the rest is discarded.
     fn sync(&self, world: &mut World) -> Result<(), EcsError> {
-        for event in &self.events {
-            event.update(world);
+        if self.update_events {
+            for event in &self.events {
+                event.update(world);
+            }
         }
         let mut applied = Ok(());
         for system in &self.systems {
