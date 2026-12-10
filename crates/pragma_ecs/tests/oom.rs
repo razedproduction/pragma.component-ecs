@@ -3,7 +3,8 @@
 //! bundles included (DECISIONS #35).
 //! Applying deferred commands without memory stops with `EcsError::CommandFailed`, keeping what
 //! was applied (DECISIONS #25). `World::send_event` without memory drops the event and creates no
-//! resource (DECISIONS #40).
+//! resource (DECISIONS #40). `World::update_events` and a warm frame loop of schedules with the
+//! manual event update do not allocate on the calling thread (DECISIONS #45).
 //!
 //! A separate test binary with a failing global allocator (DECISIONS.md #11).
 // Test code: a panic is a test failure.
@@ -13,7 +14,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use pragma_core::prelude::{PoolConfig, ThreadPool};
-use pragma_ecs::{Commands, EcsError, Events, Query, Res, Schedule, View, World};
+use pragma_ecs::{
+    Commands, EcsError, EventReader, EventWriter, Events, Query, Res, Schedule, View, World,
+};
 
 /// The system allocator, refusing every allocation on a thread that has `FAIL` raised, or the
 /// next `REFUSE` allocations on that thread.
@@ -316,6 +319,75 @@ fn send_event_without_memory_drops_the_event_and_leaves_the_world_unchanged() {
     let events = world.resource::<Events<Ping>>().unwrap();
     let sent: Vec<u32> = events.iter().map(|ping| ping.0).collect();
     assert_eq!(sent, (1..first_refused).collect::<Vec<_>>());
+}
+
+/// A zero-sized event: its buffer never allocates, so the only allocation of a first
+/// `send_event` is the world's list of event types.
+struct Tick;
+
+#[test]
+fn send_event_without_memory_for_the_event_type_list_leaves_the_world_unchanged() {
+    let mut world = World::new();
+    assert!(matches!(
+        without_memory(|| world.send_event(Tick)),
+        Err(EcsError::OutOfMemory { .. })
+    ));
+    assert!(!world.contains_resource::<Events<Tick>>());
+    world.send_event(Tick).unwrap();
+    world.update_events();
+    world.update_events();
+    assert!(world.resource::<Events<Tick>>().unwrap().is_empty());
+}
+
+fn ping(mut pings: EventWriter<Ping>) -> Result<(), EcsError> {
+    pings.send(Ping(1))?;
+    pings.send(Ping(2))
+}
+
+fn read_pings(mut pings: EventReader<Ping>) {
+    assert!(pings.read().count() <= 6);
+}
+
+#[test]
+fn update_events_and_a_warm_manual_frame_loop_do_not_allocate() {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).unwrap();
+    let mut world = World::new();
+    let mut builder = Schedule::builder().manual_event_update();
+    builder.add_system("ping", ping).unwrap();
+    let mut fixed = builder.build().unwrap();
+    let mut builder = Schedule::builder().manual_event_update();
+    builder.add_system("read", read_pings).unwrap();
+    let mut update = builder.build().unwrap();
+    world.send_event(7_u32).unwrap();
+
+    let mut frame = |world: &mut World| {
+        for _ in 0..2 {
+            fixed.run(world, &pool).unwrap();
+        }
+        update.run(world, &pool).unwrap();
+        world.update_events();
+    };
+    // Warm-up: the resources, the event-type list and the buffers reach their steady size.
+    for _ in 0..4 {
+        frame(&mut world);
+    }
+    without_memory(|| {
+        world.update_events();
+        world.update_events();
+    });
+    assert!(world.resource::<Events<Ping>>().unwrap().is_empty());
+    assert!(world.resource::<Events<u32>>().unwrap().is_empty());
+    for _ in 0..4 {
+        frame(&mut world);
+    }
+    // The sync points of the manual schedules publish into buffers with room and update
+    // nothing; `update_events` swaps the buffers.
+    without_memory(|| {
+        for _ in 0..4 {
+            frame(&mut world);
+        }
+    });
+    assert_eq!(world.resource::<Events<Ping>>().unwrap().len(), 4);
 }
 
 #[test]

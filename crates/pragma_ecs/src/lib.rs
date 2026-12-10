@@ -100,7 +100,10 @@
 //!    [`EventWriter`] record into the system's own buffers; at the end of [`Schedule::run`] the
 //!    events are published and the commands applied, system after system in registration order.
 //!    A spawned entity gets its id only then, and readers see an event from the next frame on.
-//!    Code outside systems sends events with [`World::send_event`].
+//!    Code outside systems sends events with [`World::send_event`]. A loop that runs several
+//!    schedules per frame (phases, a fixed step 0..k times) builds them with
+//!    [`ScheduleBuilder::manual_event_update`] and calls [`World::update_events`] once per frame,
+//!    so an event's lifetime is counted in frames, not in schedule runs.
 //! 6. **Errors to react to.** A system that failed or panicked
 //!    ([`EcsError::SystemFailed`], [`EcsError::SystemPanicked`]) stops the systems ordered after
 //!    it in that frame and loses its deferred commands; [`EcsError::CommandFailed`] means memory

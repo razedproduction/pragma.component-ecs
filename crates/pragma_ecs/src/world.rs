@@ -11,6 +11,7 @@ use crate::archetype::{Archetype, two_mut};
 use crate::bundle::{Bundle, BundleInfo, BundleRow, new_column};
 use crate::component::{Column, ColumnData, Component};
 use crate::entity::{Entities, Location};
+use crate::event::EventType;
 use crate::{EcsError, Entity, Event, Events, Res, Resource};
 
 /// The archetype of entities without components; it is always the first one created.
@@ -68,6 +69,9 @@ pub struct World {
     tick: u64,
     /// The tick of the first system of the running frame.
     frame_base: u64,
+    /// Every event type of the world, in the order it was first listed; what
+    /// [`update_events`](Self::update_events) updates (DECISIONS #45).
+    event_types: Vec<EventType>,
 }
 
 impl Default for World {
@@ -97,6 +101,7 @@ impl World {
             resources: Resources::new(),
             tick: 0,
             frame_base: 0,
+            event_types: Vec::new(),
         }
     }
 
@@ -127,8 +132,10 @@ impl World {
     /// Sends `event` to the [`Events<T>`] resource, creating it if the world has none. Readers
     /// see it from the next frame on (DECISIONS #26).
     ///
-    /// The first event of a type reserves its buffer before the resource is created, which then
-    /// allocates one box, as [`insert_resource`](Self::insert_resource) does (DECISIONS #20, #40).
+    /// The first event of a type reserves its buffer and the type's place among the world's
+    /// event types ([`update_events`](Self::update_events)) before the resource is created, which
+    /// then allocates one box, as [`insert_resource`](Self::insert_resource) does (DECISIONS #20,
+    /// #40, #45).
     ///
     /// ```
     /// use pragma_ecs::{EventCursor, Events, World};
@@ -145,14 +152,86 @@ impl World {
     ///
     /// # Errors
     ///
-    /// [`EcsError::OutOfMemory`] if the event buffer cannot grow; the event is dropped and the
-    /// world is unchanged (no empty [`Events<T>`] is left behind).
+    /// [`EcsError::OutOfMemory`] if the event buffer or the world's list of event types cannot
+    /// grow; the event is dropped and the world is unchanged (no empty [`Events<T>`] is left
+    /// behind).
     pub fn send_event<T: Event>(&mut self, event: T) -> Result<(), EcsError> {
         if let Some(events) = self.resources.get_mut::<Events<T>>() {
+            register(events, self.id, &mut self.event_types)?;
             return events.send(event);
         }
         let mut events = Events::new();
         events.send(event)?;
+        register(&mut events, self.id, &mut self.event_types)?;
+        self.resources.insert(events);
+        Ok(())
+    }
+
+    /// Updates the [`Events<T>`] of every event type of the world once, as the sync point of a
+    /// [`Schedule`](crate::Schedule) does: the events of the update before the last are dropped
+    /// (DECISIONS #26, #45).
+    ///
+    /// The event types of the world are those a schedule that ran over it uses, those a writer
+    /// published into it and those sent with [`send_event`](Self::send_event); they are updated
+    /// in the order they were first seen, each once, and a type whose `Events<T>` was removed is
+    /// skipped. Does not allocate.
+    ///
+    /// Meant for a frame loop that runs several schedules per frame (phases, fixed steps), all
+    /// built with [`manual_event_update`](crate::ScheduleBuilder::manual_event_update): call it
+    /// once per frame, so an event lives for the frame it was published in and the next one
+    /// however many schedules run. A schedule with the default automatic update also updates the
+    /// types it uses at its own sync point, so mixing both shortens those events' lifetime.
+    ///
+    /// ```
+    /// use pragma_core::prelude::{PoolConfig, ThreadPool};
+    /// use pragma_ecs::{EcsError, EventReader, EventWriter, ResMut, Schedule, World};
+    ///
+    /// struct Hit(u32);
+    /// #[derive(Default)]
+    /// struct Seen(Vec<usize>);
+    ///
+    /// let mut fixed = Schedule::builder().manual_event_update();
+    /// fixed.add_system("hit", |mut hits: EventWriter<Hit>| -> Result<(), EcsError> {
+    ///     hits.send(Hit(1))
+    /// })?;
+    /// let mut fixed = fixed.build()?;
+    /// let mut update = Schedule::builder().manual_event_update();
+    /// update.add_system("count", |mut hits: EventReader<Hit>, mut seen: ResMut<Seen>| {
+    ///     seen.0.push(hits.read().count());
+    /// })?;
+    /// let mut update = update.build()?;
+    ///
+    /// let mut world = World::new();
+    /// world.insert_resource(Seen::default());
+    /// let pool = ThreadPool::new(PoolConfig::default().with_workers(2))?;
+    /// for steps in [4, 0, 0] {
+    ///     for _ in 0..steps {
+    ///         fixed.run(&mut world, &pool)?; // a fixed step, 0..k times per frame
+    ///     }
+    ///     update.run(&mut world, &pool)?;
+    ///     world.update_events(); // once per frame
+    /// }
+    /// // Every hit of the four fixed steps is read once, in the frame they were sent.
+    /// assert_eq!(world.resource::<Seen>().map(|s| s.0.clone()), Some(vec![4, 0, 0]));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn update_events(&mut self) {
+        // By index: updating borrows the world mutably, and never changes the list.
+        for i in 0..self.event_types.len() {
+            if let Some(event) = self.event_types.get(i).copied() {
+                event.update(self);
+            }
+        }
+    }
+
+    /// Inserts an empty [`Events<T>`] if the world has none and lists `T` among its event types
+    /// (DECISIONS #45). Once both are done, one lookup and a comparison.
+    pub(crate) fn ensure_events<T: Event>(&mut self) -> Result<(), EcsError> {
+        if let Some(events) = self.resources.get_mut::<Events<T>>() {
+            return register(events, self.id, &mut self.event_types);
+        }
+        let mut events = Events::<T>::new();
+        register(&mut events, self.id, &mut self.event_types)?;
         self.resources.insert(events);
         Ok(())
     }
@@ -804,6 +883,31 @@ impl World {
         self.archetypes.push(Archetype::new(types, columns));
         Ok(id)
     }
+}
+
+/// Lists `T` among the event types `types` of world `world`, once; `events` remembers it, so the
+/// list is searched only the first time an `Events<T>` meets the world (DECISIONS #45).
+///
+/// # Errors
+///
+/// [`EcsError::OutOfMemory`] if the list cannot grow; nothing is changed.
+fn register<T: Event>(
+    events: &mut Events<T>,
+    world: u64,
+    types: &mut Vec<EventType>,
+) -> Result<(), EcsError> {
+    if events.registered_in(world) {
+        return Ok(());
+    }
+    let event = EventType::of::<T>();
+    if !types.contains(&event) {
+        types
+            .try_reserve(1)
+            .map_err(|_| EcsError::OutOfMemory { entities: 0 })?;
+        types.push(event);
+    }
+    events.set_registered(world);
+    Ok(())
 }
 
 #[cfg(test)]

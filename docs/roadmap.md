@@ -17,6 +17,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M6 | 1.0.0 | Stable API, publication | ✅ |
 | — | 1.0.1 | Patch: `send_event` without memory, events oracle and fuzzing, MSRV tests | ✅ |
 | — | 1.0.2 | Patch: one query iteration path, staggered column growth | 🚧 |
+| — | 1.1.0 | The runtime's requirements E1–E4: event update control, per-system enable flag, every failure of a run, despawn detection | 📋 |
 
 ---
 
@@ -134,6 +135,20 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 - [x] Bench gate: both sides built with aligned loops (DECISIONS #43)
 - [x] Bench gate: one process per measurement, one malloc arena on Linux (DECISIONS #44)
 - [ ] Release: the tag `v1.0.2` and `cargo publish` (the owner)
+
+## 1.1.0 — the runtime's requirements 📋
+
+Requested by pragma.component-runtime (its `docs/integration.md` §2.1). All additive, a minor
+release. E1 blocks the runtime's M1 and so the whole editor-first plan (pragma.engine
+`docs/roadmap.md`, stage E0); it goes first.
+
+- [x] **E1** (issue #14): a schedule option that turns off the automatic event update at the
+      sync point; `World::update_events` updating every event type once — **first, blocks E0**
+- [ ] **E2** (issue #15): `Schedule::set_enabled(name, bool)`: a disabled system stays in the
+      graph as a no-op and keeps its state (the editor pauses single modules with it)
+- [ ] **E3** (issue #16): `Schedule::run` reports every failed system of a run
+- [ ] **E4** (issue #17): entities despawned since a tick the caller keeps
+- [ ] Tests against the existing oracles; a decision record per API; release `v1.1.0` (the owner)
 
 ---
 
