@@ -16,8 +16,9 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M5 | 0.5.0 | Hardening: determinism, fuzz, benches, semver | ✅ (released in 1.0.0) |
 | M6 | 1.0.0 | Stable API, publication | ✅ |
 | — | 1.0.1 | Patch: `send_event` without memory, events oracle and fuzzing, MSRV tests | ✅ |
-| — | 1.0.2 | Patch: one query iteration path, staggered column growth | 🚧 |
-| — | 1.1.0 | The runtime's requirements E1–E4: event update control, per-system enable flag, every failure of a run, despawn detection | 📋 |
+| — | 1.0.2 | Patch: one query iteration path, staggered column growth | ✅ |
+| — | 1.1.0 | The runtime's requirement E1: event update control (manual update, `World::update_events`) | 🚧 |
+| — | 1.2.0 | The runtime's requirements E2–E4: per-system enable flag, every failure of a run, despawn detection | 📋 |
 
 ---
 
@@ -127,28 +128,37 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 - [x] CI: the MSRV job runs `cargo test` on 1.88, not only `cargo check`
 - [x] Publication on crates.io (`pragma_ecs` 1.0.1) and the tag `v1.0.1`, 2026-10-15
 
-## 1.0.2 — patch 🚧
+## 1.0.2 — patch ✅
 
 - [x] Queries and views share one iteration path (DECISIONS #41)
 - [x] Staggered column growth: the 8-table loop no longer depends on the heap layout,
   ≈ 428 → 270 µs in the bench gate (DECISIONS #42)
 - [x] Bench gate: both sides built with aligned loops (DECISIONS #43)
 - [x] Bench gate: one process per measurement, one malloc arena on Linux (DECISIONS #44)
-- [ ] Release: the tag `v1.0.2` and `cargo publish` (the owner)
+- [x] Publication on crates.io (`pragma_ecs` 1.0.2) and the tag `v1.0.2`, 2026-10-15
 
-## 1.1.0 — the runtime's requirements 📋
+## 1.1.0 — the runtime's requirement E1 🚧
+
+Requested by pragma.component-runtime (its `docs/integration.md` §2.1). E1 blocks the runtime's
+M1 and so the whole editor-first plan (pragma.engine `docs/roadmap.md`, stage E0), so it is
+released on its own; E2–E4 follow in 1.2.0. Additive, a minor release.
+
+- [x] **E1** (issue #14, PR #18): a schedule option that turns off the automatic event update at
+      the sync point; `World::update_events` updating every event type once (DECISIONS #45)
+- [x] Tests against the existing oracles (the events oracle with the manual update, a frame-loop
+      oracle in the proptests and the `events` fuzz target)
+- [ ] Release: the tag `v1.1.0` and `cargo publish` (the owner)
+
+## 1.2.0 — the runtime's requirements E2–E4 📋
 
 Requested by pragma.component-runtime (its `docs/integration.md` §2.1). All additive, a minor
-release. E1 blocks the runtime's M1 and so the whole editor-first plan (pragma.engine
-`docs/roadmap.md`, stage E0); it goes first.
+release.
 
-- [x] **E1** (issue #14): a schedule option that turns off the automatic event update at the
-      sync point; `World::update_events` updating every event type once — **first, blocks E0**
 - [ ] **E2** (issue #15): `Schedule::set_enabled(name, bool)`: a disabled system stays in the
       graph as a no-op and keeps its state (the editor pauses single modules with it)
 - [ ] **E3** (issue #16): `Schedule::run` reports every failed system of a run
 - [ ] **E4** (issue #17): entities despawned since a tick the caller keeps
-- [ ] Tests against the existing oracles; a decision record per API; release `v1.1.0` (the owner)
+- [ ] Tests against the existing oracles; a decision record per API; release `v1.2.0` (the owner)
 
 ---
 

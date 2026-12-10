@@ -13,7 +13,7 @@ caught when the schedule is built, not as a data race at run time.
 
 ## Status
 
-**1.0.2 — stable**, [on crates.io](https://crates.io/crates/pragma_ecs): version 1.0.2, the API reviewed,
+**1.1.0 — stable**, [on crates.io](https://crates.io/crates/pragma_ecs): version 1.1.0, the API reviewed,
 every public item documented with examples, and an "Integrating into an engine" section in the
 [crate docs](crates/pragma_ecs/src/lib.rs). A `World` of generational `Entity` ids,
 components in archetype tables (bundles spawn straight into their final table) and resources;
@@ -23,8 +23,9 @@ parallel on the pragma.core thread pool; and systems — plain functions of `Vie
 of the pragma.core frame graph. Systems with disjoint access run in parallel; conflicting
 systems without an explicit order are rejected when the schedule is built. Structural changes
 from systems are deferred commands and events are published at the end of the frame, both in
-a fixed order; `Added<T>` / `Changed<T>` filters see what changed since a query or system last
-ran. [`examples/ecs_sim`](examples/ecs_sim) runs a simulation through all of it and checks that
+a fixed order; a frame loop of several schedules (phases, a fixed step) can update events once
+per frame instead (`ScheduleBuilder::manual_event_update`, `World::update_events`);
+`Added<T>` / `Changed<T>` filters see what changed since a query or system last ran. [`examples/ecs_sim`](examples/ecs_sim) runs a simulation through all of it and checks that
 the state hash of every tick is the same on 1, 2 and N workers; its determinism suite checks
 seven scenarios against committed golden hashes on Windows and Linux in CI. World operations,
 commands and change ticks are fuzzed against naive oracles, a bench gate guards performance,
@@ -33,7 +34,7 @@ and baseline benchmarks compare the crate with `hecs` and `bevy_ecs`. See the
 
 ```toml
 [dependencies]
-pragma_ecs = "1.0"
+pragma_ecs = "1.1"
 ```
 
 ```rust
