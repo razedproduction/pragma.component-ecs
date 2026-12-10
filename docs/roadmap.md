@@ -17,7 +17,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M6 | 1.0.0 | Stable API, publication | ✅ |
 | — | 1.0.1 | Patch: `send_event` without memory, events oracle and fuzzing, MSRV tests | ✅ |
 | — | 1.0.2 | Patch: one query iteration path, staggered column growth | ✅ |
-| — | 1.1.0 | The runtime's requirement E1: event update control (manual update, `World::update_events`) | 🚧 |
+| — | 1.1.0 | The runtime's requirement E1: event update control (manual update, `World::update_events`) | ✅ |
 | — | 1.2.0 | The runtime's requirements E2–E4: per-system enable flag, every failure of a run, despawn detection | 📋 |
 
 ---
@@ -137,7 +137,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 - [x] Bench gate: one process per measurement, one malloc arena on Linux (DECISIONS #44)
 - [x] Publication on crates.io (`pragma_ecs` 1.0.2) and the tag `v1.0.2`, 2026-10-15
 
-## 1.1.0 — the runtime's requirement E1 🚧
+## 1.1.0 — the runtime's requirement E1 ✅
 
 Requested by pragma.component-runtime (its `docs/integration.md` §2.1). E1 blocks the runtime's
 M1 and so the whole editor-first plan (pragma.engine `docs/roadmap.md`, stage E0), so it is
@@ -147,7 +147,7 @@ released on its own; E2–E4 follow in 1.2.0. Additive, a minor release.
       the sync point; `World::update_events` updating every event type once (DECISIONS #45)
 - [x] Tests against the existing oracles (the events oracle with the manual update, a frame-loop
       oracle in the proptests and the `events` fuzz target)
-- [ ] Release: the tag `v1.1.0` and `cargo publish` (the owner)
+- [x] Publication on crates.io (`pragma_ecs` 1.1.0) and the tag `v1.1.0`, 2026-12-10
 
 ## 1.2.0 — the runtime's requirements E2–E4 📋
 
