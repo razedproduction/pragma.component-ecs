@@ -4,6 +4,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-10
+
+A minor release: the runtime's requirement E1 (DECISIONS #45). Additive; the default behaviour
+is unchanged.
+
 ### Added
 
 - `ScheduleBuilder::manual_event_update` and `World::update_events` (E1, issue #14, DECISIONS
@@ -15,6 +20,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   dropped before the later phases read them. The default schedule behaves as before.
   `World::send_event` and a schedule's first run can now also fail with `OutOfMemory` when the
   world's list of event types cannot grow.
+
+### Changed
+
+- The workspace lockfile takes `pin-project-lite` 0.2.19 (0.2.17, through `tracing`, was yanked
+  and failed `cargo deny`); dependents resolve their own versions, so nothing changes for users.
 
 ## [1.0.2] - 2026-10-16
 
