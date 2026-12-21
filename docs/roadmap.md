@@ -160,6 +160,33 @@ release.
 - [ ] **E4** (issue #17): entities despawned since a tick the caller keeps
 - [ ] Tests against the existing oracles; a decision record per API; release `v1.2.0` (the owner)
 
+## Candidate — unsafe storage for fragmented worlds 📋
+
+Not scheduled. The owner now allows narrowly scoped `unsafe` in components for measured
+optimizations (coordinator workspace `AGENTS.md`, "Component unsafe budgets"). DECISIONS #34
+measured iteration over one large table, where `unsafe` storage would buy nothing. It did not
+isolate the two cases where the M5 baseline still trails `hecs`:
+
+- 20 rows in each of 26 tables: 1.62 µs against 0.35 µs (`bevy_ecs` 1.04 µs). The cost is fixed
+  per table: one `downcast` per boxed column and the `Option` handling, not the rows.
+- Adding and removing a component on 10 000 entities: 3.06 ms against 1.85 ms (`bevy_ecs`
+  2.59 ms). Moving a row makes one virtual call per component.
+
+Iteration over large tables is already memory-bound and faster than `bevy_ecs`; spawning is
+fixed by bundles (DECISIONS #35), not by storage.
+
+- [ ] Benchmarks that isolate per-table overhead (many small tables, 1–8 query elements) and row
+      moves (add/remove with 2–8 components), with the best practical safe variant of each
+      (for example, caching downcast slices per table) as the reference
+- [ ] Only if the gap to the safe variant exceeds noise: type-erased byte columns (bytes,
+      `Layout`, drop function) and cached column pointers per table, in a dedicated crate under
+      `unsafe_allowed`, behind the existing safe API
+- [ ] A decision that supersedes #9, #13 and #34 for that crate only, with the measured results,
+      exact sites, safety invariants and per-file counts in `[unsafe_budget]`
+- [ ] Miri on storage tests (Tree Borrows); equivalence tests against the current storage with
+      the existing oracles, proptests and fuzz targets; drop and panic-during-move cases
+- [ ] No change to the public API or to determinism; the bench gate shows the gain
+
 ---
 
 ## Out of scope
