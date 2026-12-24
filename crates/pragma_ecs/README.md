@@ -44,8 +44,9 @@ let pool = ThreadPool::new(PoolConfig::default())?;
 schedule.run(&mut world, &pool)?; // once per frame
 ```
 
-No `unsafe`, no panics in the library (typed `#[non_exhaustive]` errors), bounded allocations
-(`try_reserve` → `EcsError::OutOfMemory`), pure-Rust dependencies. The crate documentation has
+No panics in the library (typed `#[non_exhaustive]` errors), bounded allocations (`try_reserve` →
+`EcsError::OutOfMemory`), pure-Rust dependencies, `unsafe` in one small file (the column storage),
+counted, documented and run under Miri. The crate documentation has
 an "Integrating into an engine" section; the design, the decision log and the benchmarks against
 `hecs` and `bevy_ecs` are in the
 [repository](https://github.com/razedproduction/pragma.component-ecs).

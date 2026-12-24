@@ -4,7 +4,7 @@
 //! columns in every table) is swapped with an empty one kept in the graph resource of the same
 //! type. Systems borrow `Columns<T>` through the graph's per-resource lock, so systems with
 //! disjoint component access run in parallel without `unsafe`. After the frame the same swap puts
-//! the store back. A swap moves three words per component type, however many tables there are,
+//! the store back. A swap moves six words per component type, however many tables there are,
 //! and never allocates (DECISIONS #46).
 #![forbid(unsafe_code)]
 

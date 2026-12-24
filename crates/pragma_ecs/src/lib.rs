@@ -53,7 +53,8 @@
 //! ```
 //!
 //! Every operation that grows storage reserves memory with `try_reserve` and reports a failure
-//! as [`EcsError::OutOfMemory`] instead of aborting; the library contains no `unsafe` code.
+//! as [`EcsError::OutOfMemory`] instead of aborting. `unsafe` code is confined to one private
+//! module, the rows of a component column; every other file forbids it.
 //!
 //! ## Semver guarantees
 //!

@@ -125,6 +125,7 @@ cargo +nightly fuzz run world_ops
 
 ```bash
 cargo bench --manifest-path baseline/Cargo.toml --bench baseline
+cargo bench --manifest-path baseline/Cargo.toml --bench storage   # fixed costs: tables, moves, frames
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (1.99.0); the minimum supported Rust version is
@@ -137,8 +138,10 @@ The same rules as pragma.core, checked in CI on every PR:
 - **Pure Rust.** No C/C++ compiled into the dependency tree (`cargo deny`, `tools/audit_workspace.py`).
 - **No panics in the library.** `unwrap`/`expect`/`panic!`/unchecked indexing are denied by lints;
   failures are typed `#[non_exhaustive]` errors.
-- **No `unsafe`** in the library, storage included ([DECISIONS #6, #9](DECISIONS.md)); the only
-  `unsafe` is a failing test allocator, counted in the `layers.toml` budget (#11).
+- **`unsafe` in one file.** `crates/pragma_ecs/src/raw.rs` holds the rows of a column and the
+  cast of a store to its type, behind a safe interface ([DECISIONS #46](DECISIONS.md)); every
+  other file forbids it. The exact count is a budget in `layers.toml`, and the storage tests run
+  under Miri in CI.
 - **Bounded allocations.** Storage grows through `try_reserve`; out of memory is
   `EcsError::OutOfMemory` with the world unchanged, not an abort.
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
