@@ -7,7 +7,8 @@ Checks:
   2. Layers: every internal crate depends only on crates of a strictly
      lower layer (layers.toml), except for explicit [allow] exceptions.
   3. Crate hygiene: `[lints] workspace = true` and `#![forbid(unsafe_code)]`
-     (except for crates in unsafe_allowed).
+     (in crates of unsafe_allowed: `#![deny(unsafe_code)]` in the root and
+     `#![forbid(unsafe_code)]` in every other source file without an unsafe budget).
   4. Per-file `unsafe` count against `[unsafe_budget]` in layers.toml; with
      `--unsafe-baseline=<layers.toml of the base revision>`, growth requires a new DECISIONS.md entry.
 
@@ -154,7 +155,26 @@ def check_layers(root: Path, members: dict[str, Path], r: Report) -> dict:
     return cfg
 
 
-def check_hygiene(members: dict[str, Path], layers_cfg: dict, r: Report) -> None:
+def check_unsafe_files(root: Path, name: str, d: Path, crate_root: Path, layers_cfg: dict,
+                       r: Report) -> None:
+    """A crate that may use `unsafe` still forbids it in every source file without a budget: the
+    crate root denies it (so that single modules can allow it), the other files forbid it."""
+    budget = layers_cfg.get("unsafe_budget", {})
+    for path in sorted((d / "src").rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        code = strip_comments_and_strings(path.read_text(encoding="utf-8", errors="replace"))
+        if path == crate_root:
+            wanted = ("#![deny(unsafe_code)]", "#![forbid(unsafe_code)]")
+        elif rel in budget:
+            continue
+        else:
+            wanted = ("#![forbid(unsafe_code)]",)
+        if not any(attribute in code for attribute in wanted):
+            r.errors.append(f"{name}: {rel} lacks {wanted[0]} (or give the file an "
+                            "[unsafe_budget] in layers.toml)")
+
+
+def check_hygiene(root: Path, members: dict[str, Path], layers_cfg: dict, r: Report) -> None:
     unsafe_ok = set(layers_cfg.get("unsafe_allowed", []))
     for name, d in members.items():
         manifest = load_toml(d / "Cargo.toml")
@@ -165,9 +185,7 @@ def check_hygiene(members: dict[str, Path], layers_cfg: dict, r: Report) -> None
             text = rp.read_text(encoding="utf-8", errors="replace")
             has_forbid = "#![forbid(unsafe_code)]" in text
             if name in unsafe_ok:
-                if "undocumented_unsafe_blocks" not in text and "#![deny(unsafe_op_in_unsafe_fn)]" not in text:
-                    r.warnings.append(f"{name}: unsafe is allowed; add #![deny(unsafe_op_in_unsafe_fn)] "
-                                      "and run the tests under Miri")
+                check_unsafe_files(root, name, d, rp, layers_cfg, r)
             elif not has_forbid:
                 r.errors.append(f"{name}: {rp.relative_to(d)} lacks #![forbid(unsafe_code)] "
                                 "(or add the crate to unsafe_allowed in layers.toml)")
@@ -400,7 +418,7 @@ def main() -> None:
     if not members:
         r.errors.append("workspace has no members")
     layers_cfg = check_layers(root, members, r)
-    check_hygiene(members, layers_cfg, r)
+    check_hygiene(root, members, layers_cfg, r)
     baseline_cfg = None
     for a in sys.argv[1:]:
         if a.startswith("--unsafe-baseline="):

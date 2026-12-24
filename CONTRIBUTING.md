@@ -32,9 +32,20 @@ A new crate or module is considered done when it has:
 
 ## `unsafe`
 
-Forbidden everywhere (`#![forbid(unsafe_code)]`) until a decision record allows it in a specific
-crate (DECISIONS #6). Then: the crate goes into `unsafe_allowed` in `layers.toml`, every file gets
-a budget in `[unsafe_budget]`, every block a `// SAFETY:` comment, and the crate runs under Miri in CI.
+Allowed in one file, `crates/pragma_ecs/src/raw.rs`, by DECISIONS #46; forbidden everywhere else
+(#6). The rules, checked by the audit and the lints:
+
+- A crate with `unsafe` is listed in `unsafe_allowed` in `layers.toml`. Its root has
+  `#![deny(unsafe_code)]`, every source file without a budget `#![forbid(unsafe_code)]`.
+- `[unsafe_budget]` holds the exact count per file with its decisions. Growth, a new file or a new
+  crate needs a new decision with measurements against the best safe variant.
+- Every block has a `// SAFETY:` comment that says why it holds, not what it does.
+- CI runs the storage tests under Miri. Locally (the tests that use a thread pool need
+  `-Zmiri-tree-borrows -Zmiri-ignore-leaks`, because of its crossbeam-epoch):
+
+  ```bash
+  MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p pragma_ecs --test storage
+  ```
 
 ## Dependencies
 
