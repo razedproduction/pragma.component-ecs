@@ -449,15 +449,17 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
             // After the table id and the columns of `Q`.
             let mut slots = entry.iter();
             slots.nth(Q::COLUMNS);
-            if !F::may_pass(ticks, &mut slots.clone(), last_run) {
+            let Some(first) = F::first_pass(ticks, &mut slots.clone(), last_run) else {
                 continue;
-            }
+            };
             let rows = table_rows(world.archetypes(), entry);
             self.mask.try_reserve(rows).map_err(oom)?;
-            let start = self.mask.len();
-            self.mask.resize(start.saturating_add(rows), true);
+            let end = self.mask.len().saturating_add(rows);
+            let start = self.mask.len().saturating_add(first.min(rows));
+            self.mask.resize(start, false);
+            self.mask.resize(end, true);
             let segment = self.mask.get_mut(start..).unwrap_or_default();
-            F::mask(ticks, &mut slots, last_run, segment);
+            F::mask(ticks, &mut slots, last_run, first, segment);
             self.passing.extend_from_slice(entry);
         }
         Ok(())

@@ -307,18 +307,23 @@ pub trait QueryFilter: Sealed {
     #[doc(hidden)]
     fn ticks(world: &World) -> Self::Ticks<'_>;
 
-    /// Whether every row filter passes some row of a matching table, whose column numbers are the
-    /// next in `slots`: if not, no row passes the filter.
+    /// A row of a matching table, whose column numbers are the next in `slots`, before which no
+    /// row passes the filter; `None` if no row at all does.
     #[doc(hidden)]
-    fn may_pass(ticks: Self::Ticks<'_>, slots: &mut slice::Iter<'_, u32>, last_run: u64) -> bool;
+    fn first_pass(
+        ticks: Self::Ticks<'_>,
+        slots: &mut slice::Iter<'_, u32>,
+        last_run: u64,
+    ) -> Option<usize>;
 
-    /// Clears the entries of `mask` (one per row of a matching table, whose column numbers are
-    /// the next in `slots`) whose row fails the filter.
+    /// Clears the entries of `mask` (one per row, from the row `first` on, of a matching table,
+    /// whose column numbers are the next in `slots`) whose row fails the filter.
     #[doc(hidden)]
     fn mask(
         ticks: Self::Ticks<'_>,
         slots: &mut slice::Iter<'_, u32>,
         last_run: u64,
+        first: usize,
         mask: &mut [bool],
     );
 
@@ -793,13 +798,14 @@ macro_rules! tuple_query {
             }
 
             #[inline(always)]
-            fn may_pass(
+            fn first_pass(
                 ticks: Self::Ticks<'_>,
                 slots: &mut slice::Iter<'_, u32>,
                 last_run: u64,
-            ) -> bool {
-                // No short circuit: every filter takes its numbers.
-                true $(& $name::may_pass(ticks.$index, slots, last_run))+
+            ) -> Option<usize> {
+                // All before the first `?`: every filter takes its numbers.
+                let first = ($($name::first_pass(ticks.$index, slots, last_run),)+);
+                Some(0_usize$(.max(first.$index?))+)
             }
 
             #[inline(always)]
@@ -807,9 +813,10 @@ macro_rules! tuple_query {
                 ticks: Self::Ticks<'_>,
                 slots: &mut slice::Iter<'_, u32>,
                 last_run: u64,
+                first: usize,
                 mask: &mut [bool],
             ) {
-                $($name::mask(ticks.$index, slots, last_run, mask);)+
+                $($name::mask(ticks.$index, slots, last_run, first, mask);)+
             }
 
             type Guard<'w> = ($($name::Guard<'w>,)+);
@@ -858,11 +865,11 @@ macro_rules! table_filter {
 
         fn ticks(_: &World) -> Self::Ticks<'_> {}
 
-        fn may_pass((): (), _: &mut slice::Iter<'_, u32>, _: u64) -> bool {
-            true
+        fn first_pass((): (), _: &mut slice::Iter<'_, u32>, _: u64) -> Option<usize> {
+            Some(0)
         }
 
-        fn mask((): (), _: &mut slice::Iter<'_, u32>, _: u64, _: &mut [bool]) {}
+        fn mask((): (), _: &mut slice::Iter<'_, u32>, _: u64, _: usize, _: &mut [bool]) {}
 
         type Guard<'w> = ();
 
@@ -882,6 +889,9 @@ impl QueryFilter for () {
         true
     }
 }
+
+/// How many ticks a change filter compares at once while it looks for the first new one.
+const TICK_BLOCK: usize = 128;
 
 /// A [`QueryFilter`]: only entities that have a `T` component, whose value is not read.
 ///
@@ -989,19 +999,19 @@ macro_rules! tick_filter {
         }
 
         #[inline(always)]
-        fn may_pass(
+        fn first_pass(
             ticks: Self::Ticks<'_>,
             slots: &mut slice::Iter<'_, u32>,
             last_run: u64,
-        ) -> bool {
-            slots
-                .next()
-                .and_then(|slot| ticks.get(index(*slot)))
-                // No short circuit, so the loop vectorizes.
-                .is_some_and(|column| {
-                    let newer = |any, tick: &u64| any | (*tick > last_run);
-                    column.$which().iter().fold(false, newer)
-                })
+        ) -> Option<usize> {
+            let column = ticks.get(index(*slots.next()?))?;
+            // In blocks, each without a branch per row, so the loop over a block vectorizes and
+            // the ticks after the first new one are read only once, by `mask`.
+            let block = column.$which().chunks(TICK_BLOCK).position(|block| {
+                let newer = |any, tick: &u64| any | (*tick > last_run);
+                block.iter().fold(false, newer)
+            })?;
+            Some(block.saturating_mul(TICK_BLOCK))
         }
 
         #[inline(always)]
@@ -1009,11 +1019,13 @@ macro_rules! tick_filter {
             ticks: Self::Ticks<'_>,
             slots: &mut slice::Iter<'_, u32>,
             last_run: u64,
+            first: usize,
             mask: &mut [bool],
         ) {
-            match slots.next().and_then(|slot| ticks.get(index(*slot))) {
-                Some(column) if column.$which().len() == mask.len() => {
-                    for (keep, tick) in mask.iter_mut().zip(column.$which()) {
+            let column = slots.next().and_then(|slot| ticks.get(index(*slot)));
+            match column.and_then(|column| column.$which().get(first..)) {
+                Some(ticks) if ticks.len() == mask.len() => {
+                    for (keep, tick) in mask.iter_mut().zip(ticks) {
                         // `&=`, not `&&`: no branch, so the loop vectorizes.
                         *keep &= *tick > last_run;
                     }
@@ -1211,15 +1223,27 @@ mod tests {
             world.spawn_bundle((value,)).unwrap();
         }
         let mut mask = [true, true, false];
-        <Changed<u32>>::mask(<Changed<u32>>::ticks(&world), &mut [0].iter(), 1, &mut mask);
+        <Changed<u32>>::mask(
+            <Changed<u32>>::ticks(&world),
+            &mut [0].iter(),
+            1,
+            0,
+            &mut mask,
+        );
         assert_eq!(mask, [false, true, false]);
         type Both = (Added<u32>, With<u8>);
         let mut mask = [true; 3];
-        Both::mask(Both::ticks(&world), &mut [0].iter(), 2, &mut mask);
+        Both::mask(Both::ticks(&world), &mut [0].iter(), 2, 0, &mut mask);
         assert_eq!(mask, [false, false, true]);
         // A missing column clears everything.
         let mut mask = [true; 3];
-        <Changed<u64>>::mask(<Changed<u64>>::ticks(&world), &mut [0].iter(), 0, &mut mask);
+        <Changed<u64>>::mask(
+            <Changed<u64>>::ticks(&world),
+            &mut [0].iter(),
+            0,
+            0,
+            &mut mask,
+        );
         assert_eq!(mask, [false; 3]);
         const { assert!(<(With<u8>, Without<u16>) as QueryFilter>::DENSE) };
         const { assert!(!<(With<u8>, Changed<u16>) as QueryFilter>::DENSE) };
