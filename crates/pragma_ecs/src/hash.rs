@@ -3,6 +3,7 @@
 //! A `TypeId` is already a hash of its type, so SipHash's protection against chosen keys buys
 //! nothing here and costs more than the rest of a warm spawn. The keys are type ids and lists of
 //! them, never user data.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};

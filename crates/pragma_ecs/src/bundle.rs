@@ -1,5 +1,6 @@
 //! Bundles: several components added to an entity at once, in one move to their final table
 //! (DECISIONS #35).
+#![forbid(unsafe_code)]
 
 use std::any::{TypeId, type_name};
 use std::fmt;
@@ -7,7 +8,8 @@ use std::slice;
 
 use crate::EcsError;
 use crate::component::Component;
-use crate::store::{ColumnAt, Store, Stores, new_store};
+use crate::raw::AnyStore;
+use crate::store::{ColumnAt, Stores};
 
 mod sealed {
     /// Keeps [`Bundle`](super::Bundle) closed: its machinery is internal (DECISIONS #35).
@@ -65,7 +67,7 @@ pub trait Bundle: Sealed + Send + Sync + 'static {
 }
 
 /// One component type of a bundle: its id, name and an empty store of it.
-type Entry = (TypeId, &'static str, fn() -> Box<dyn Store>);
+type Entry = (TypeId, &'static str, fn() -> AnyStore);
 
 /// The component types of a bundle. Internal; visible only because [`Bundle`] names it.
 #[doc(hidden)]
@@ -110,14 +112,14 @@ impl BundleInfo {
     }
 
     /// The component types with their store constructors, in tuple order.
-    pub(crate) fn components(&self) -> impl Iterator<Item = (TypeId, fn() -> Box<dyn Store>)> {
+    pub(crate) fn components(&self) -> impl Iterator<Item = (TypeId, fn() -> AnyStore)> {
         self.components.iter().map(|(ty, _, new)| (*ty, *new))
     }
 
     /// Adds the component type `T`. Does not allocate if room was reserved.
     pub(crate) fn push<T: Component>(&mut self) {
         self.components
-            .push((TypeId::of::<T>(), type_name::<T>(), new_store::<T>));
+            .push((TypeId::of::<T>(), type_name::<T>(), AnyStore::new::<T>));
     }
 }
 

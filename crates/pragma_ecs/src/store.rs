@@ -4,6 +4,7 @@
 //! type, in ascending table order. A table knows its columns by address ([`ColumnAt`]). One
 //! `downcast` therefore gives a query the typed columns of *all* its tables, a row moves between
 //! two tables inside its store, and lending a type to a frame swaps one store.
+#![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId};
 use std::collections::TryReserveError;
@@ -11,9 +12,10 @@ use std::fmt;
 
 use crate::EcsError;
 use crate::archetype::two_mut;
-use crate::component::{ColumnData, Component};
+use crate::component::Component;
 use crate::fetch::StoreRef;
 use crate::hash::TypeIdMap;
+use crate::raw::{AnyStore, ColumnData};
 
 /// The address of a column: its component type's store and the column's place in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +110,7 @@ pub(crate) trait Store: Any + Send + Sync {
     /// Drops `row` of the column `slot`; the last row takes its place. `false` if out of range.
     fn drop_row(&mut self, slot: u32, row: usize) -> bool;
 
-    /// The row count of the column `slot`, if its ticks have as many rows (a debug check).
+    /// The row count of the column `slot` (a debug check).
     fn rows(&self, slot: u32) -> Option<usize>;
 }
 
@@ -151,19 +153,14 @@ impl<T: Component> Store for Columns<T> {
     }
 
     fn rows(&self, slot: u32) -> Option<usize> {
-        self.tables.get(index(slot))?.aligned_len()
+        self.tables.get(index(slot))?.len().into()
     }
-}
-
-/// An empty store of `T`.
-pub(crate) fn new_store<T: Component>() -> Box<dyn Store> {
-    Box::new(Columns::<T>::default())
 }
 
 /// The stores of a world, numbered in the order their component types were first used.
 #[derive(Default)]
 pub(crate) struct Stores {
-    list: Vec<Box<dyn Store>>,
+    list: Vec<AnyStore>,
     ids: TypeIdMap<TypeId, u32>,
 }
 
@@ -174,7 +171,7 @@ impl Stores {
     }
 
     /// The store of `ty`, created with `new` if there is none; `None` if it cannot be allocated.
-    pub(crate) fn ensure(&mut self, ty: TypeId, new: fn() -> Box<dyn Store>) -> Option<u32> {
+    pub(crate) fn ensure(&mut self, ty: TypeId, new: fn() -> AnyStore) -> Option<u32> {
         if let Some(id) = self.id(ty) {
             return Some(id);
         }
@@ -182,12 +179,14 @@ impl Stores {
         self.list.try_reserve(1).ok()?;
         self.ids.try_reserve(1).ok()?;
         self.ids.insert(ty, id);
-        self.list.push(new());
+        let store = new();
+        debug_assert_eq!(store.ty(), ty);
+        self.list.push(store);
         Some(id)
     }
 
     pub(crate) fn get_mut(&mut self, id: u32) -> Option<&mut dyn Store> {
-        Some(self.list.get_mut(index(id))?.as_mut())
+        Some(self.list.get_mut(index(id))?.erased_mut())
     }
 
     /// Every column of `T`; empty if no table has `T`.
@@ -220,14 +219,12 @@ impl Stores {
 
     /// The store `id`, if it is the one of `T`.
     pub(crate) fn typed<T: Component>(&self, id: u32) -> Option<&Columns<T>> {
-        let store: &dyn Any = self.list.get(index(id))?.as_ref();
-        store.downcast_ref()
+        self.list.get(index(id))?.typed()
     }
 
     /// The store `id`, mutably, if it is the one of `T`.
     pub(crate) fn typed_mut<T: Component>(&mut self, id: u32) -> Option<&mut Columns<T>> {
-        let store: &mut dyn Any = self.list.get_mut(index(id))?.as_mut();
-        store.downcast_mut()
+        self.list.get_mut(index(id))?.typed_mut()
     }
 
     /// The column at `at`, mutably, if it holds `T`.
@@ -256,7 +253,7 @@ impl Stores {
 
     /// The row count of the column at `at` (a debug check).
     pub(crate) fn rows(&self, at: ColumnAt) -> Option<usize> {
-        self.list.get(index(at.store))?.rows(at.slot)
+        self.list.get(index(at.store))?.erased().rows(at.slot)
     }
 
     /// The stores with the numbers of `plan` (ascending), shared.
@@ -265,7 +262,7 @@ impl Stores {
         plan: &[(u32, TypeId)],
     ) -> impl Iterator<Item = (TypeId, StoreRef<'w>)> {
         plan.iter().filter_map(|(id, ty)| {
-            let store: &'w dyn Any = self.list.get(index(*id))?.as_ref();
+            let store: &'w dyn Any = self.list.get(index(*id))?.erased();
             Some((*ty, StoreRef::Shared(store)))
         })
     }
@@ -279,7 +276,7 @@ impl Stores {
         let mut rest = self.list.iter_mut();
         let mut next = 0_usize;
         plan.iter().filter_map(move |(id, ty)| {
-            let store: &'w mut dyn Any = rest.nth(index(*id).checked_sub(next)?)?.as_mut();
+            let store: &'w mut dyn Any = rest.nth(index(*id).checked_sub(next)?)?.erased_mut();
             next = index(*id).saturating_add(1);
             Some((*ty, StoreRef::Unique(store)))
         })
@@ -294,10 +291,10 @@ mod tests {
     fn rows_move_inside_a_store() {
         let mut stores = Stores::default();
         let id = stores
-            .ensure(TypeId::of::<u32>(), new_store::<u32>)
+            .ensure(TypeId::of::<u32>(), AnyStore::new::<u32>)
             .unwrap();
         assert_eq!(
-            stores.ensure(TypeId::of::<u32>(), new_store::<u32>),
+            stores.ensure(TypeId::of::<u32>(), AnyStore::new::<u32>),
             Some(id)
         );
         assert!(stores.typed::<u64>(id).is_none());

@@ -1,4 +1,5 @@
 //! Queries: typed iteration over the entities whose components match (DECISIONS #12–#15, #28).
+#![forbid(unsafe_code)]
 
 use std::any::TypeId;
 use std::fmt;

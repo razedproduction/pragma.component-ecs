@@ -1,4 +1,5 @@
 //! Schedules: systems as tasks of the `pragma_core` frame graph (DECISIONS #17–#21).
+#![forbid(unsafe_code)]
 
 use std::fmt;
 use std::mem;

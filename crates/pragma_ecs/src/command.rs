@@ -1,5 +1,6 @@
 //! Deferred commands: structural changes recorded by systems and applied at the sync point
 //! (DECISIONS #23–#25).
+#![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId};
 use std::fmt;

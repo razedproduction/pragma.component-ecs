@@ -205,7 +205,8 @@
 //! assert_eq!(engine.frame(1.0 / 60.0, false)?, 101);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-#![forbid(unsafe_code)]
+// Every file but `raw.rs` forbids `unsafe` itself; the audit checks it (DECISIONS #46).
+#![deny(unsafe_code)]
 
 mod access;
 mod archetype;
@@ -220,6 +221,8 @@ mod fetch;
 mod hash;
 mod lend;
 mod query;
+#[allow(unsafe_code, reason = "the storage of the columns, DECISIONS #46")]
+mod raw;
 mod resource;
 mod schedule;
 mod store;

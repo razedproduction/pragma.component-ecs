@@ -1,6 +1,7 @@
 //! Archetype tables (DECISIONS #8): entities with the same component set share a table whose
 //! columns are parallel to its `entities` row list. The columns themselves live in the stores of
 //! their component types (DECISIONS #46); a table holds their addresses.
+#![forbid(unsafe_code)]
 
 use std::any::TypeId;
 use std::slice;

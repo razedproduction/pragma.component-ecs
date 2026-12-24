@@ -9,6 +9,7 @@
 //!
 //! Row filters ([`Added`], [`Changed`]) do not take part in that pass: they fill a mask of the
 //! passing rows from the tick columns before the data columns are borrowed (DECISIONS #28).
+#![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
@@ -20,7 +21,7 @@ use pragma_core::graph::{self, TaskContext};
 
 use crate::access::{Access, AccessKind};
 use crate::change::{Mut, MutIter, MutSlice};
-use crate::component::ColumnData;
+use crate::raw::ColumnData;
 use crate::store::{ABSENT, Columns, index};
 use crate::{Component, EcsError, Entity, World};
 
@@ -1132,12 +1133,14 @@ impl<T: Component> QueryFilter for Changed<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ColumnAt, Stores, new_store};
+    use crate::store::{ColumnAt, Stores};
 
     /// Stores with one column of `T` per element of `tables`.
     fn stores<T: Component + Copy>(tables: &[&[T]]) -> Stores {
         let mut stores = Stores::default();
-        let id = stores.ensure(TypeId::of::<T>(), new_store::<T>).unwrap();
+        let id = stores
+            .ensure(TypeId::of::<T>(), crate::raw::AnyStore::new::<T>)
+            .unwrap();
         for (slot, values) in (0..).zip(tables) {
             stores.get_mut(id).unwrap().push_table(slot);
             let column = stores

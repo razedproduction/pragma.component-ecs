@@ -1,4 +1,5 @@
 //! Systems: functions whose parameters declare what they access (DECISIONS #17).
+#![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::fmt;

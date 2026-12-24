@@ -1,4 +1,5 @@
 //! Entity ids and their allocator (DECISIONS #10).
+#![forbid(unsafe_code)]
 
 use std::{fmt, mem};
 

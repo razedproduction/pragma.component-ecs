@@ -1,4 +1,5 @@
 //! Declared component and resource access of queries and systems (DECISIONS #14, #17).
+#![forbid(unsafe_code)]
 
 use std::any::{TypeId, type_name};
 use std::fmt;

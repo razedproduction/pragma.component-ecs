@@ -1,4 +1,5 @@
 //! The world: entities and their components in archetype tables.
+#![forbid(unsafe_code)]
 
 use crate::hash::TypeIdMap;
 use std::any::TypeId;
@@ -12,7 +13,8 @@ use crate::bundle::{Bundle, BundleInfo, BundleRow};
 use crate::component::Component;
 use crate::entity::{Entities, FREE, Location};
 use crate::event::EventType;
-use crate::store::{ColumnAt, Store, Stores, index, new_store};
+use crate::raw::AnyStore;
+use crate::store::{ColumnAt, Stores, index};
 use crate::{EcsError, Entity, Event, Events, Res, Resource};
 
 /// The archetype of entities without components; it is always the first one created.
@@ -467,7 +469,7 @@ impl World {
         let missing = || EcsError::NoSuchEntity { entity };
         let from = self.entities.location(entity).ok_or_else(missing)?;
         let tick = self.next_tick();
-        let edge = self.edge(from.archetype, TypeId::of::<T>(), Some(new_store::<T>))?;
+        let edge = self.edge(from.archetype, TypeId::of::<T>(), Some(AnyStore::new::<T>))?;
         let row = if edge.to == from.archetype {
             from.row() // The type is already there: replace in place.
         } else {
@@ -735,7 +737,7 @@ impl World {
         &mut self,
         source: u32,
         ty: TypeId,
-        add: Option<fn() -> Box<dyn Store>>,
+        add: Option<fn() -> AnyStore>,
     ) -> Result<Edge, EcsError> {
         let table = self.table(source)?;
         if let Some(edge) = table.edge(add.is_some(), ty) {
@@ -754,7 +756,7 @@ impl World {
         &mut self,
         source: u32,
         ty: TypeId,
-        add: Option<fn() -> Box<dyn Store>>,
+        add: Option<fn() -> AnyStore>,
         removed: Option<ColumnAt>,
     ) -> Result<Edge, EcsError> {
         let entities = self.entities.len();

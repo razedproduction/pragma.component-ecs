@@ -6,6 +6,7 @@
 //! disjoint component access run in parallel without `unsafe`. After the frame the same swap puts
 //! the store back. A swap moves three words per component type, however many tables there are,
 //! and never allocates (DECISIONS #46).
+#![forbid(unsafe_code)]
 
 use std::any::TypeId;
 use std::mem;

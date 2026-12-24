@@ -1,4 +1,5 @@
 //! Resources: singletons stored in the world (DECISIONS #20).
+#![forbid(unsafe_code)]
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
