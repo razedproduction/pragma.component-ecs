@@ -10,13 +10,13 @@ use pragma_core::jobs::{Grain, ThreadPool};
 
 use crate::access::Access;
 use crate::archetype::Archetype;
-use crate::component::Ticks;
-use crate::fetch::{ColumnRef, QueryData, QueryFilter, ReadOnlyQueryData};
-use crate::{EcsError, Entity, World};
+use crate::fetch::{QueryData, QueryFilter, ReadOnlyQueryData, StoreRef};
+use crate::store::index;
+use crate::{EcsError, World};
 
 /// A typed query: the entities that have the components `Q` asks for and pass the filter `F`.
 ///
-/// `Q` is what is yielded per entity ([`QueryData`]: `&T`, `&mut T`, `Option<&T>`, [`Entity`]
+/// `Q` is what is yielded per entity ([`QueryData`]: `&T`, `&mut T`, `Option<&T>`, [`Entity`](crate::Entity)
 /// or a tuple of them); `F` restricts the entities visited ([`QueryFilter`]: [`With`],
 /// [`Without`], [`Added`], [`Changed`] or a tuple of them; `()` by default). `&mut T` yields a
 /// [`Mut<T>`](crate::Mut), which records the change when it is written.
@@ -78,11 +78,16 @@ pub struct Query<Q: QueryData, F: QueryFilter = ()> {
     world: Option<u64>,
     /// Archetype tables already checked: ids `0..seen`.
     seen: usize,
-    /// Ids of the matching tables, ascending.
-    matched: Vec<usize>,
+    /// The stores of the component types used that exist, ascending.
+    stores: Vec<(u32, TypeId)>,
+    /// The matching tables in ascending order, [`STRIDE`](Self::STRIDE) numbers each: the table
+    /// id, then its column numbers in the stores of `Q` and of `F`.
+    matched: Vec<u32>,
+    /// For a row filter: the entries of `matched` for the tables where some row passes.
+    passing: Vec<u32>,
     /// The world's change tick at the previous call (DECISIONS #27).
     last_run: u64,
-    /// For a row filter: whether each row of the matching tables passes, table after table.
+    /// For a row filter: whether each row of the `passing` tables passes, table after table.
     mask: Vec<bool>,
     marker: PhantomData<fn() -> (Q, F)>,
 }
@@ -91,12 +96,19 @@ impl<Q: QueryData, F: QueryFilter> fmt::Debug for Query<Q, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Query")
             .field("access", &self.access)
-            .field("matched_tables", &self.matched.len())
+            .field("matched_tables", &self.entries().len())
             .finish_non_exhaustive()
     }
 }
 
 impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
+    /// Numbers per matching table in the cache.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "a constant of at most a few dozens"
+    )]
+    const STRIDE: usize = 1 + Q::COLUMNS + F::COLUMNS;
+
     /// A query for `Q` filtered by `F`, with its declared access checked.
     ///
     /// ```
@@ -124,7 +136,9 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
             access,
             world: None,
             seen: 0,
+            stores: Vec::new(),
             matched: Vec::new(),
+            passing: Vec::new(),
             last_run: 0,
             mask: Vec::new(),
             marker: PhantomData,
@@ -177,7 +191,7 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
     {
         self.prepare(world, world.change_tick())?;
         Ok(QueryIter {
-            rows: Rows::new(self.shared(world), &self.mask),
+            rows: Rows::new(self.shared(world)),
         })
     }
 
@@ -210,7 +224,7 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
         let tick = world.next_tick();
         self.prepare(world, tick)?;
         Ok(QueryIterMut {
-            rows: Rows::new(Exclusive::new(world, &self.matched, tick), &self.mask),
+            rows: Rows::new(self.unique(world, tick)),
         })
     }
 
@@ -259,8 +273,8 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
         G: Fn(Q::Item<'w>) + Sync,
     {
         self.prepare(world, world.change_tick())?;
-        let plan = Plan::new(world.archetypes(), &self.matched, grain);
-        run::<Q, F, G>(self.shared(world), &self.mask, plan, pool, &f, world.len())
+        let plan = self.plan(world, grain);
+        run(self.shared(world), plan, pool, &f, world.len())
     }
 
     /// Calls `f` for every matching entity of `world`, in parallel on `pool`, with mutable
@@ -307,9 +321,8 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
         let tick = world.next_tick();
         self.prepare(world, tick)?;
         let entities = world.len();
-        let plan = Plan::new(world.archetypes(), &self.matched, grain);
-        let tables = Exclusive::new(world, &self.matched, tick);
-        run::<Q, F, G>(tables, &self.mask, plan, pool, &f, entities)
+        let plan = self.plan(world, grain);
+        run(self.unique(world, tick), plan, pool, &f, entities)
     }
 
     /// Brings the cache up to date with `world`, records `now` as the tick of this call and
@@ -318,18 +331,61 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
     fn prepare(&mut self, world: &World, now: u64) -> Result<(), EcsError> {
         self.update(world)?;
         let last_run = mem::replace(&mut self.last_run, now);
-        let tables = world.archetypes();
-        self.fill_mask(tables, last_run, world.len(), |id, ty| {
-            tables.get(id)?.ticks(ty)
-        })
+        if F::DENSE {
+            return Ok(());
+        }
+        self.fill_mask(world, last_run, F::ticks(world))
     }
 
     /// The matching tables of a shared `world`.
-    fn shared<'w, 's>(&'s self, world: &'w World) -> Shared<'w, 's> {
-        Shared {
-            tables: world.archetypes(),
-            ids: self.matched.iter(),
+    fn shared<'w, 's>(&'s self, world: &'w World) -> Tables<'w, 's, Q, F> {
+        let stores = world.stores().shared(&self.stores);
+        self.tables(world.archetypes(), cursor::<Q>(stores), 0)
+    }
+
+    /// The matching tables of an exclusively borrowed `world`; a write is stamped with `tick`.
+    fn unique<'w, 's>(&'s self, world: &'w mut World, tick: u64) -> Tables<'w, 's, Q, F> {
+        let (tables, stores) = world.table_parts();
+        self.tables(tables, cursor::<Q>(stores.unique(&self.stores)), tick)
+    }
+
+    /// The tables to visit among `tables`, their columns read and written through `cursor`.
+    pub(crate) fn tables<'w, 's>(
+        &'s self,
+        tables: &'w [Archetype],
+        cursor: Q::Cursor<'w>,
+        tick: u64,
+    ) -> Tables<'w, 's, Q, F> {
+        let visit = if F::DENSE {
+            &self.matched
+        } else {
+            &self.passing
+        };
+        Tables {
+            tables,
+            entries: Self::split(visit),
+            mask: &self.mask,
+            cursor,
+            tick,
+            marker: PhantomData,
         }
+    }
+
+    /// The cached entries of the matching tables.
+    fn entries(&self) -> slice::ChunksExact<'_, u32> {
+        Self::split(&self.matched)
+    }
+
+    /// The entries of `matched` or `passing`.
+    fn split(numbers: &[u32]) -> slice::ChunksExact<'_, u32> {
+        let stride = Self::STRIDE; // not a const argument: it depends on type parameters
+        numbers.chunks_exact(stride)
+    }
+
+    /// How a parallel run over the matching tables of `world` splits their rows.
+    pub(crate) fn plan(&self, world: &World, grain: Grain) -> Plan {
+        let rows = |entry| table_rows(world.archetypes(), entry);
+        Plan::from_lens(self.entries().map(rows), grain)
     }
 
     /// Brings the cache of matching tables up to date with `world`.
@@ -337,188 +393,138 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
         if self.world != Some(world.id()) {
             self.world = Some(world.id());
             self.seen = 0;
+            self.stores.clear();
             self.matched.clear();
             self.last_run = 0;
         }
-        let tables = world.archetypes();
-        for (id, table) in tables.iter().enumerate().skip(self.seen) {
+        if self.seen < world.archetypes().len() {
+            self.add_tables(world)?;
+        }
+        Ok(())
+    }
+
+    /// The part of [`update`](Self::update) that runs when the world has new tables.
+    #[cold]
+    fn add_tables(&mut self, world: &World) -> Result<(), EcsError> {
+        let entities = world.len();
+        let oom = |_| EcsError::OutOfMemory { entities };
+        // New tables may have come with new stores.
+        self.stores.clear();
+        let types = self.access.components();
+        self.stores.try_reserve(types.len()).map_err(oom)?;
+        self.stores
+            .extend(types.filter_map(|ty| Some((world.stores().id(ty)?, ty))));
+        self.stores.sort_unstable();
+
+        for (id, table) in (0_u32..).zip(world.archetypes()).skip(self.seen) {
             let types: &[TypeId] = table.types();
             if Q::matches(types) && F::matches(types) {
-                self.matched
-                    .try_reserve(1)
-                    .map_err(|_| EcsError::OutOfMemory {
-                        entities: world.len(),
-                    })?;
+                self.matched.try_reserve(Self::STRIDE).map_err(oom)?;
                 self.matched.push(id);
+                let slot = |ty| table.column(ty).map(|at| at.slot);
+                Q::locate(&slot, &mut self.matched);
+                F::locate(&slot, &mut self.matched);
             }
-            self.seen = id.saturating_add(1);
+            self.seen = index(id).saturating_add(1);
         }
+        debug_assert!(self.entries().remainder().is_empty(), "whole entries");
         Ok(())
     }
 
-    /// Fills the row mask of a row filter for the matching tables of `tables` (nothing for a
-    /// table filter); `ticks(table id, type)` looks up a tick column.
-    pub(crate) fn fill_mask<'a>(
+    /// Fills the row mask of a row filter from the tick columns `ticks` and keeps the tables
+    /// where some row passes.
+    pub(crate) fn fill_mask(
         &mut self,
-        tables: &[Archetype],
+        world: &World,
         last_run: u64,
-        entities: usize,
-        ticks: impl Fn(usize, TypeId) -> Option<Ticks<'a>>,
+        ticks: F::Ticks<'_>,
     ) -> Result<(), EcsError> {
+        let entities = world.len();
+        let oom = |_| EcsError::OutOfMemory { entities };
         self.mask.clear();
-        if F::DENSE {
-            return Ok(());
-        }
-        let rows = |id: &usize| tables.get(*id).map_or(0, Archetype::len);
-        let total = self.matched.iter().map(rows).fold(0, usize::saturating_add);
-        self.mask
-            .try_reserve(total)
-            .map_err(|_| EcsError::OutOfMemory { entities })?;
-        for id in &self.matched {
+        self.passing.clear();
+        self.passing.try_reserve(self.matched.len()).map_err(oom)?;
+        for entry in Self::split(&self.matched) {
+            let rows = table_rows(world.archetypes(), entry);
+            if rows == 0 {
+                continue;
+            }
+            self.mask.try_reserve(rows).map_err(oom)?;
             let start = self.mask.len();
-            self.mask.resize(start.saturating_add(rows(id)), true);
-            if let Some(segment) = self.mask.get_mut(start..) {
-                F::mask(&|ty| ticks(*id, ty), last_run, segment);
+            self.mask.resize(start.saturating_add(rows), true);
+            let segment = self.mask.get_mut(start..).unwrap_or_default();
+            // After the table id and the columns of `Q`.
+            let mut slots = entry.iter();
+            slots.nth(Q::COLUMNS);
+            F::mask(ticks, &mut slots, last_run, segment);
+            if segment.contains(&true) {
+                self.passing.extend_from_slice(entry);
+            } else {
+                self.mask.truncate(start);
             }
         }
         Ok(())
     }
-
-    /// Ids of the matching tables, ascending, as of the last [`update`](Self::update).
-    pub(crate) fn matched(&self) -> &[usize] {
-        &self.matched
-    }
-
-    /// The row mask of the last [`fill_mask`](Self::fill_mask).
-    pub(crate) fn mask(&self) -> &[bool] {
-        &self.mask
-    }
 }
 
-/// The rows of one table for `Q`, given the table's columns as `columns` (parallel to `types`).
-fn fetch<'w, Q: QueryData>(
-    types: &[TypeId],
-    columns: impl Iterator<Item = ColumnRef<'w>>,
-    entities: &'w [Entity],
-    tick: u64,
-) -> Option<Q::Slice<'w>> {
+/// The number of rows of the table a cache entry is for.
+fn table_rows(tables: &[Archetype], entry: &[u32]) -> usize {
+    entry
+        .first()
+        .and_then(|id| tables.get(index(*id)))
+        .map_or(0, Archetype::len)
+}
+
+/// The columns of `Q` in `stores`.
+fn cursor<'w, Q: QueryData>(stores: impl Iterator<Item = (TypeId, StoreRef<'w>)>) -> Q::Cursor<'w> {
     let mut state = Q::State::default();
-    for (ty, column) in types.iter().zip(columns) {
-        Q::offer(&mut state, *ty, &mut Some(column));
+    for (ty, store) in stores {
+        Q::offer(&mut state, ty, &mut Some(store));
     }
-    Q::finish(state, entities, tick)
+    Q::cursor(state)
 }
 
-fn fetch_shared<Q: QueryData>(table: &Archetype) -> Option<Q::Slice<'_>> {
-    let columns = table
-        .columns()
-        .iter()
-        .map(|c| ColumnRef::Shared(c.as_any()));
-    fetch::<Q>(table.types(), columns, table.entities(), 0)
-}
+/// The rows of a table and their part of the row mask (empty for a table filter).
+type Chunk<'w, 'm, Q> = (<Q as QueryData>::Slice<'w>, &'m [bool]);
 
-fn fetch_unique<Q: QueryData>(table: &mut Archetype, tick: u64) -> Option<Q::Slice<'_>> {
-    let (types, columns, entities) = table.parts_mut();
-    let columns = columns
-        .iter_mut()
-        .map(|c| ColumnRef::Unique(c.as_any_mut()));
-    fetch::<Q>(types, columns, entities, tick)
-}
-
-/// Where the rows of a query come from, table by table: the tables of a shared world
-/// ([`Shared`]), of an exclusively borrowed world ([`Exclusive`]) or the columns lent to a
-/// system (`Lent`, in `system.rs`). [`Rows`] and [`run`] walk any of them, so `Query` and
-/// `View` share one sequential and one parallel path.
-pub(crate) trait Tables<'w, Q: QueryData> {
-    /// The row count and the rows of the next matching table (`None` for the rows if a column
-    /// is missing); `None` after the last table.
-    fn next_table(&mut self) -> Option<(usize, Option<Q::Slice<'w>>)>;
-
-    /// The number of matching tables not visited yet.
-    fn left(&self) -> usize;
-}
-
-/// The matching tables of a shared world.
-pub(crate) struct Shared<'w, 's> {
+/// The tables a query visits, one by one: of a shared world, of an exclusively borrowed world or
+/// lent to a system. `Query` and `View` differ only in where the cursor comes from, so they share
+/// one sequential and one parallel path.
+pub(crate) struct Tables<'w, 's, Q: QueryData, F> {
     tables: &'w [Archetype],
-    ids: slice::Iter<'s, usize>,
-}
-
-impl<'w, Q: QueryData> Tables<'w, Q> for Shared<'w, '_> {
-    #[inline(always)]
-    fn next_table(&mut self) -> Option<(usize, Option<Q::Slice<'w>>)> {
-        let &id = self.ids.next()?;
-        let table = self.tables.get(id)?;
-        Some((table.len(), fetch_shared::<Q>(table)))
-    }
-
-    fn left(&self) -> usize {
-        self.ids.len()
-    }
-}
-
-/// The matching tables of an exclusively borrowed world, without `unsafe`: the slice of tables
-/// is split past every table handed out.
-pub(crate) struct Exclusive<'w, 's> {
-    rest: &'w mut [Archetype],
-    /// The id of `rest[0]`.
-    offset: usize,
-    ids: slice::Iter<'s, usize>,
+    /// The cache entries of the tables not visited yet ([`Query::matched`]).
+    entries: slice::ChunksExact<'s, u32>,
+    /// The row mask of these tables; empty for a table filter.
+    mask: &'s [bool],
+    cursor: Q::Cursor<'w>,
     /// The change tick a write stamps.
     tick: u64,
-}
-
-impl<'w, 's> Exclusive<'w, 's> {
-    fn new(world: &'w mut World, ids: &'s [usize], tick: u64) -> Self {
-        Self {
-            rest: world.archetypes_mut(),
-            offset: 0,
-            ids: ids.iter(),
-            tick,
-        }
-    }
-}
-
-impl<'w, Q: QueryData> Tables<'w, Q> for Exclusive<'w, '_> {
-    #[inline(always)]
-    fn next_table(&mut self) -> Option<(usize, Option<Q::Slice<'w>>)> {
-        let &id = self.ids.next()?;
-        let rest = mem::take(&mut self.rest);
-        let skip = id.checked_sub(self.offset)?.min(rest.len());
-        let (table, rest) = rest.split_at_mut(skip).1.split_first_mut()?;
-        self.rest = rest;
-        self.offset = id.saturating_add(1);
-        Some((table.len(), fetch_unique::<Q>(table, self.tick)))
-    }
-
-    fn left(&self) -> usize {
-        self.ids.len()
-    }
-}
-
-/// Hands out the row mask of a filter table by table; empty for a table filter.
-struct Masks<'m, F> {
-    rest: &'m [bool],
     marker: PhantomData<fn() -> F>,
 }
 
-impl<'m, F: QueryFilter> Masks<'m, F> {
-    const fn new(mask: &'m [bool]) -> Self {
-        Self {
-            rest: mask,
-            marker: PhantomData,
-        }
-    }
-
-    /// The mask of the next table, of `rows` rows.
+impl<'w, 's, Q: QueryData, F: QueryFilter> Tables<'w, 's, Q, F> {
+    /// The rows of the next table that has any, with their count and mask.
     #[inline(always)]
-    fn take(&mut self, rows: usize) -> &'m [bool] {
-        if F::DENSE {
-            return &[];
+    fn next_table(&mut self) -> Option<(usize, Chunk<'w, 's, Q>)> {
+        loop {
+            let (id, slots) = self.entries.next()?.split_first()?;
+            let entities = self.tables.get(index(*id))?.entities();
+            if entities.is_empty() {
+                continue;
+            }
+            let mask = if F::DENSE {
+                &[]
+            } else {
+                let (mask, rest) = self.mask.split_at(entities.len().min(self.mask.len()));
+                self.mask = rest;
+                mask
+            };
+            let rows = Q::rows(&mut self.cursor, &mut slots.iter(), entities, self.tick);
+            debug_assert!(rows.is_some(), "a matching table has every column");
+            if let Some(rows) = rows {
+                return Some((entities.len(), (rows, mask)));
+            }
         }
-        let (mask, rest) = self.rest.split_at(rows.min(self.rest.len()));
-        self.rest = rest;
-        mask
     }
 }
 
@@ -545,95 +551,73 @@ fn fold_rows<'w, Q: QueryData, F: QueryFilter, B>(
 /// The rest of one table: its rows and, for a row filter, the rest of its row mask.
 struct Masked<'m, I> {
     items: I,
-    mask: Option<slice::Iter<'m, bool>>,
+    mask: slice::Iter<'m, bool>,
 }
 
 impl<I: Iterator> Masked<'_, I> {
     /// The whole per-row path (this, the element iterators, the table switch of [`Rows`]) is
-    /// inlined into the caller's loop, and the table-filter case is decided once per table
-    /// rather than per row (DECISIONS #37).
+    /// inlined into the caller's loop, and for a table filter nothing of the mask is left in it
+    /// (DECISIONS #37).
     #[inline(always)]
-    fn next(&mut self) -> Option<I::Item> {
-        match &mut self.mask {
-            None => self.items.next(),
-            Some(mask) => loop {
-                let item = self.items.next()?;
-                if mask.next().copied().unwrap_or(false) {
-                    return Some(item);
-                }
-            },
+    fn next<F: QueryFilter>(&mut self) -> Option<I::Item> {
+        if F::DENSE {
+            return self.items.next();
+        }
+        loop {
+            let item = self.items.next()?;
+            if self.mask.next().copied().unwrap_or(false) {
+                return Some(item);
+            }
         }
     }
 }
 
-/// The sequential iterator of every query and view: the rows of the matching tables of `T`
-/// that pass the filter `F`, table by table (DECISIONS #41).
-pub(crate) struct Rows<'w, 'm, Q: QueryData, F, T> {
+/// The sequential iterator of every query and view: the rows of `tables` that pass the filter
+/// `F`, table by table (DECISIONS #41).
+pub(crate) struct Rows<'w, 'm, Q: QueryData, F> {
     /// The rest of the current table; `None` before the first one.
     rows: Option<Masked<'m, Q::Iter<'w>>>,
-    /// The row mask of the tables not visited yet.
-    masks: Masks<'m, F>,
-    tables: T,
+    tables: Tables<'w, 'm, Q, F>,
 }
 
-impl<'w, 'm, Q: QueryData, F: QueryFilter, T: Tables<'w, Q>> Rows<'w, 'm, Q, F, T> {
-    pub(crate) const fn new(tables: T, mask: &'m [bool]) -> Self {
-        Self {
-            rows: None,
-            masks: Masks::new(mask),
-            tables,
-        }
+impl<'w, 'm, Q: QueryData, F: QueryFilter> Rows<'w, 'm, Q, F> {
+    pub(crate) const fn new(tables: Tables<'w, 'm, Q, F>) -> Self {
+        Self { rows: None, tables }
     }
 
-    /// The rows of the next matching table (`None` inside if a column is missing); `None`
-    /// after the last table.
-    #[inline(always)]
-    fn table(&mut self) -> Option<Option<Masked<'m, Q::Iter<'w>>>> {
-        let (len, rows) = self.tables.next_table()?;
-        let mask = self.masks.take(len);
-        Some(rows.map(|rows| Masked {
-            items: Q::iter(rows),
-            mask: (!F::DENSE).then_some(mask.iter()),
-        }))
-    }
-
+    /// The number of tables not visited yet.
     pub(crate) fn left(&self) -> usize {
-        self.tables.left()
+        self.tables.entries.len()
     }
 }
 
-impl<'w, Q: QueryData, F: QueryFilter, T: Tables<'w, Q>> Iterator for Rows<'w, '_, Q, F, T> {
+impl<'w, Q: QueryData, F: QueryFilter> Iterator for Rows<'w, '_, Q, F> {
     type Item = Q::Item<'w>;
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(item) = self.rows.as_mut().and_then(Masked::next) {
+            if let Some(item) = self.rows.as_mut().and_then(Masked::next::<F>) {
                 return Some(item);
             }
-            self.rows = self.table()?;
+            let (_, (rows, mask)) = self.tables.next_table()?;
+            self.rows = Some(Masked {
+                items: Q::iter(rows),
+                mask: mask.iter(),
+            });
         }
     }
 
     fn fold<B, G: FnMut(B, Self::Item) -> B>(self, init: B, mut g: G) -> B {
-        let Self {
-            rows,
-            mut masks,
-            mut tables,
-        } = self;
+        let Self { rows, mut tables } = self;
         let mut acc = match rows {
-            Some(Masked { items, mask: None }) => fold_rows::<Q, (), B>(items, &[], init, &mut g),
-            Some(Masked {
-                items,
-                mask: Some(mask),
-            }) => fold_rows::<Q, F, B>(items, mask.as_slice(), init, &mut g),
+            Some(Masked { items, mask }) => {
+                fold_rows::<Q, F, B>(items, mask.as_slice(), init, &mut g)
+            }
             None => init,
         };
-        while let Some((len, rows)) = tables.next_table() {
-            let mask = masks.take(len);
-            if let Some(rows) = rows {
-                acc = fold_rows::<Q, F, B>(Q::iter(rows), mask, acc, &mut g);
-            }
+        while let Some((_, (rows, mask))) = tables.next_table() {
+            acc = fold_rows::<Q, F, B>(Q::iter(rows), mask, acc, &mut g);
         }
         acc
     }
@@ -644,20 +628,11 @@ impl<'w, Q: QueryData, F: QueryFilter, T: Tables<'w, Q>> Iterator for Rows<'w, '
 pub(crate) struct Plan {
     /// Rows per chunk, at least 1.
     size: usize,
-    /// Number of chunks: a chunk never spans two tables.
+    /// Number of chunks, at most: a chunk never spans two tables.
     chunks: usize,
 }
 
 impl Plan {
-    /// The plan for the tables of `tables` with the ids `matched`.
-    pub(crate) fn new(tables: &[Archetype], matched: &[usize], grain: Grain) -> Self {
-        let lens = matched
-            .iter()
-            .filter_map(|&id| tables.get(id))
-            .map(Archetype::len);
-        Self::from_lens(lens, grain)
-    }
-
     fn from_lens(lens: impl Iterator<Item = usize> + Clone, grain: Grain) -> Self {
         let total = lens.clone().fold(0, usize::saturating_add);
         let size = grain.chunk_size(total).max(1);
@@ -668,14 +643,10 @@ impl Plan {
     }
 }
 
-/// The rows of a chunk and their part of the row mask (empty for a table filter).
-type Chunk<'w, 'm, Q> = (<Q as QueryData>::Slice<'w>, &'m [bool]);
-
-/// Splits the rows of every table of `tables` (with its part of the row mask `mask`) into
-/// chunks by `plan` and runs `f` over the rows that pass on `pool`.
+/// Splits the rows of every table of `tables` (with its part of the row mask) into chunks by
+/// `plan` and runs `f` over the rows that pass on `pool`.
 pub(crate) fn run<'w, Q, F, G>(
-    mut tables: impl Tables<'w, Q>,
-    mask: &[bool],
+    mut tables: Tables<'w, '_, Q, F>,
     plan: Plan,
     pool: &ThreadPool,
     f: &G,
@@ -690,10 +661,7 @@ where
     chunks
         .try_reserve_exact(plan.chunks)
         .map_err(|_| EcsError::OutOfMemory { entities })?;
-    let mut masks = Masks::<F>::new(mask);
-    while let Some((mut len, rows)) = tables.next_table() {
-        let mut mask = masks.take(len);
-        let Some(mut rows) = rows else { continue };
+    while let Some((mut len, (mut rows, mut mask))) = tables.next_table() {
         while len > plan.size {
             let (head, tail) = Q::split_at(rows, plan.size);
             let (head_mask, tail_mask) = mask.split_at(plan.size.min(mask.len()));
@@ -702,11 +670,9 @@ where
             mask = tail_mask;
             len = len.saturating_sub(plan.size);
         }
-        if len > 0 {
-            chunks.push(Some((rows, mask)));
-        }
+        chunks.push(Some((rows, mask)));
     }
-    debug_assert_eq!(chunks.len(), plan.chunks);
+    debug_assert!(chunks.len() <= plan.chunks, "the chunks were reserved");
     pool.parallel_for(&mut chunks, Grain::Fixed(1), |chunk| {
         if let Some((rows, mask)) = chunk.take() {
             fold_rows::<Q, F, ()>(Q::iter(rows), mask, (), |(), item| f(item));
@@ -730,7 +696,7 @@ where
 /// # Ok::<(), pragma_ecs::EcsError>(())
 /// ```
 pub struct QueryIter<'w, 's, Q: QueryData, F: QueryFilter = ()> {
-    rows: Rows<'w, 's, Q, F, Shared<'w, 's>>,
+    rows: Rows<'w, 's, Q, F>,
 }
 
 impl<Q: QueryData, F: QueryFilter> fmt::Debug for QueryIter<'_, '_, Q, F> {
@@ -770,7 +736,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, Q, F> {
 /// # Ok::<(), pragma_ecs::EcsError>(())
 /// ```
 pub struct QueryIterMut<'w, 's, Q: QueryData, F: QueryFilter = ()> {
-    rows: Rows<'w, 's, Q, F, Exclusive<'w, 's>>,
+    rows: Rows<'w, 's, Q, F>,
 }
 
 impl<Q: QueryData, F: QueryFilter> fmt::Debug for QueryIterMut<'_, '_, Q, F> {
@@ -797,7 +763,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, '_, Q, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Changed, With, Without};
+    use crate::{Changed, Entity, With, Without};
 
     #[derive(Debug, PartialEq)]
     struct A(u32);

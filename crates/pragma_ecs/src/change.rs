@@ -121,6 +121,11 @@ impl<'w, T> MutSlice<'w, T> {
         })
     }
 
+    /// Number of rows.
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
     /// Splits the rows at `mid` (clamped to the row count).
     pub(crate) fn split_at(self, mid: usize) -> (Self, Self) {
         let mid = mid.min(self.values.len()).min(self.ticks.len());

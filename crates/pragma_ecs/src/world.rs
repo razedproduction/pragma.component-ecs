@@ -7,15 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pragma_core::graph::Resources;
 
-use crate::archetype::{Archetype, two_mut};
-use crate::bundle::{Bundle, BundleInfo, BundleRow, new_column};
-use crate::component::{Column, ColumnData, Component};
-use crate::entity::{Entities, Location};
+use crate::archetype::{Archetype, BundleEdge, DropRow, Edge, two_mut};
+use crate::bundle::{Bundle, BundleInfo, BundleRow};
+use crate::component::Component;
+use crate::entity::{Entities, FREE, Location};
 use crate::event::EventType;
+use crate::store::{ColumnAt, Store, Stores, index, new_store};
 use crate::{EcsError, Entity, Event, Events, Res, Resource};
 
 /// The archetype of entities without components; it is always the first one created.
-const EMPTY: usize = 0;
+const EMPTY: u32 = 0;
 
 /// The id of the next world created. 2^64 worlds will not be created in one process.
 static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(0);
@@ -61,8 +62,13 @@ pub struct World {
     id: u64,
     entities: Entities,
     archetypes: Vec<Archetype>,
+    /// The columns of every table, by component type (DECISIONS #46).
+    stores: Stores,
     /// Archetype lookup by its sorted component type list.
-    by_types: TypeIdMap<Vec<TypeId>, usize>,
+    by_types: TypeIdMap<Vec<TypeId>, u32>,
+    /// For every cached bundle transition, the columns of the bundle's types in the table
+    /// reached, in tuple order ([`BundleEdge::columns`]).
+    bundle_columns: Vec<ColumnAt>,
     /// The resources, and the slots a schedule lends the columns through (DECISIONS #18, #20).
     resources: Resources,
     /// The last change tick taken (DECISIONS #27).
@@ -97,7 +103,9 @@ impl World {
             id: NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed),
             entities: Entities::default(),
             archetypes: Vec::new(),
+            stores: Stores::default(),
             by_types: TypeIdMap::default(),
+            bundle_columns: Vec::new(),
             resources: Resources::new(),
             tick: 0,
             frame_base: 0,
@@ -307,18 +315,7 @@ impl World {
     /// entity index space is used up. The world is unchanged in both cases.
     pub fn spawn(&mut self) -> Result<Entity, EcsError> {
         self.ensure_empty_table()?;
-        let table = self
-            .archetypes
-            .get_mut(EMPTY)
-            .ok_or(EcsError::CapacityExhausted)?;
-        table.reserve_row()?;
-        let row = table.entities().len();
-        let entity = self.entities.alloc(Location {
-            archetype: EMPTY,
-            row,
-        })?;
-        table.push_entity(entity);
-        Ok(entity)
+        self.place(EMPTY)
     }
 
     /// Creates an entity with the components of `bundle`, directly in the table of that
@@ -353,19 +350,16 @@ impl World {
     /// empty table) and `bundle` is dropped.
     pub fn spawn_bundle<B: Bundle>(&mut self, bundle: B) -> Result<Entity, EcsError> {
         self.ensure_empty_table()?;
-        let to = self.bundle_target::<B>(EMPTY)?;
+        let edge = self.bundle_edge::<B>(EMPTY)?;
         let tick = self.next_tick();
-        let table = self
-            .archetypes
-            .get_mut(to)
-            .ok_or(EcsError::CapacityExhausted)?;
-        table.reserve_row()?;
-        let row = table.len();
-        let entity = self.entities.alloc(Location { archetype: to, row })?;
+        let entity = self.place(edge.to)?;
         // Nothing can fail from here on: the room is reserved.
-        bundle.write(&mut BundleRow::new(table, row, tick));
-        table.push_entity(entity);
-        debug_assert!(table.is_aligned(), "the bundle filled every column");
+        let row = self
+            .archetypes
+            .get(index(edge.to))
+            .map_or(0, Archetype::len);
+        self.write_bundle(bundle, edge, row.saturating_sub(1), tick);
+        debug_assert!(self.is_aligned(edge.to), "the bundle filled every column");
         Ok(entity)
     }
 
@@ -398,30 +392,16 @@ impl World {
     pub fn insert_bundle<B: Bundle>(&mut self, entity: Entity, bundle: B) -> Result<(), EcsError> {
         let missing = || EcsError::NoSuchEntity { entity };
         let from = self.entities.location(entity).ok_or_else(missing)?;
-        let to = self.bundle_target::<B>(from.archetype)?;
+        let edge = self.bundle_edge::<B>(from.archetype)?;
         let tick = self.next_tick();
-        if to == from.archetype {
-            // Every type is already there: replace in place.
-            let table = self.archetypes.get_mut(to).ok_or_else(missing)?;
-            bundle.write(&mut BundleRow::new(table, from.row, tick));
-            return Ok(());
-        }
-
-        let (source, dest) =
-            two_mut(&mut self.archetypes, from.archetype, to).ok_or_else(missing)?;
-        dest.reserve_row()?;
+        let row = if edge.to == from.archetype {
+            from.row() // Every type is already there: replace in place.
+        } else {
+            self.move_entity(entity, from, edge.to)?
+        };
         // Nothing can fail from here on: the room is reserved.
-        let row = dest.len();
-        let mut left_behind = 0_usize;
-        source.move_row(from.row, dest, |_, _| {
-            left_behind = left_behind.saturating_add(1);
-        });
-        debug_assert_eq!(left_behind, 0, "the target has every source column");
-        bundle.write(&mut BundleRow::new(dest, row, tick));
-        let row = dest.push_entity(entity);
-        debug_assert!(dest.is_aligned(), "the bundle filled every new column");
-        let swapped = source.swap_remove_entity(from.row);
-        self.settle(entity, Location { archetype: to, row }, swapped, from);
+        self.write_bundle(bundle, edge, row, tick);
+        debug_assert!(self.is_aligned(edge.to), "the bundle filled every column");
         Ok(())
     }
 
@@ -446,14 +426,15 @@ impl World {
         let location = self.entities.location(entity).ok_or_else(missing)?;
         let table = self
             .archetypes
-            .get_mut(location.archetype)
+            .get_mut(index(location.archetype))
             .ok_or_else(missing)?;
-        table.drop_row(location.row);
-        let swapped = table.swap_remove_entity(location.row);
+        let swapped = table.swap_remove_entity(location.row());
         self.entities.free(entity);
         if let Some(moved) = swapped {
             self.entities.relocate(moved, location);
         }
+        // Last, because dropping a component may panic: the entity is gone by then.
+        DropRow::new(&mut self.stores, table, location.row()).run();
         Ok(())
     }
 
@@ -486,30 +467,18 @@ impl World {
         let missing = || EcsError::NoSuchEntity { entity };
         let from = self.entities.location(entity).ok_or_else(missing)?;
         let tick = self.next_tick();
-        let source = self
-            .archetypes
-            .get_mut(from.archetype)
-            .ok_or_else(missing)?;
-        if let Some(slot) = source.get_mut::<T>(from.row, tick) {
-            return Ok(Some(std::mem::replace(slot, value)));
-        }
-
-        let to = self.target(from.archetype, TypeId::of::<T>(), Some(new_column::<T>))?;
-        let (source, dest) =
-            two_mut(&mut self.archetypes, from.archetype, to).ok_or_else(missing)?;
-        dest.reserve_row()?;
+        let edge = self.edge(from.archetype, TypeId::of::<T>(), Some(new_store::<T>))?;
+        let row = if edge.to == from.archetype {
+            from.row() // The type is already there: replace in place.
+        } else {
+            self.move_entity(entity, from, edge.to)?
+        };
         // Nothing can fail from here on: the room is reserved.
-        let mut left_behind = 0_usize;
-        source.move_row(from.row, dest, |_, _| {
-            left_behind = left_behind.saturating_add(1);
-        });
-        debug_assert_eq!(left_behind, 0, "the target has every source column");
-        let pushed = dest.push_component(value, tick);
-        debug_assert!(pushed, "the target has a column of the inserted type");
-        let row = dest.push_entity(entity);
-        let swapped = source.swap_remove_entity(from.row);
-        self.settle(entity, Location { archetype: to, row }, swapped, from);
-        Ok(None)
+        let column = self.stores.column_mut::<T>(edge.at);
+        debug_assert!(column.is_some(), "the target has a column of the type");
+        let old = column.and_then(|column| column.put(row, value, tick));
+        debug_assert!(self.is_aligned(edge.to), "the target is filled");
+        Ok(old)
     }
 
     /// Detaches the component of type `T` from `entity` and returns it; `Ok(None)` if the entity
@@ -534,50 +503,18 @@ impl World {
         let missing = || EcsError::NoSuchEntity { entity };
         let from = self.entities.location(entity).ok_or_else(missing)?;
         let ty = TypeId::of::<T>();
-        if !self
-            .archetypes
-            .get(from.archetype)
-            .ok_or_else(missing)?
-            .has(ty)
-        {
-            return Ok(None);
-        }
-
-        let to = self.target(from.archetype, ty, None)?;
-        let (source, dest) =
-            two_mut(&mut self.archetypes, from.archetype, to).ok_or_else(missing)?;
-        dest.reserve_row()?;
-        // Nothing can fail from here on: the room is reserved.
-        let row = from.row;
-        let mut taken = None;
-        source.move_row(row, dest, |_, column| {
-            let removed_type = column.as_any().is::<ColumnData<T>>();
-            debug_assert!(
-                removed_type,
-                "only the column of the removed type is left behind"
-            );
-            match column.as_any_mut().downcast_mut::<ColumnData<T>>() {
-                Some(values) if row < values.len() => {
-                    taken = values.swap_remove(row).map(|(value, _, _)| value);
-                }
-                // Unreachable; keeps the columns aligned anyway.
-                _ => {
-                    column.swap_remove_drop(row);
-                }
-            }
-        });
-        let new_row = dest.push_entity(entity);
-        let swapped = source.swap_remove_entity(row);
-        self.settle(
-            entity,
-            Location {
-                archetype: to,
-                row: new_row,
-            },
-            swapped,
-            from,
-        );
-        Ok(taken)
+        let edge = match self.table(from.archetype)?.edge(false, ty) {
+            Some(edge) => edge,
+            None if self.table(from.archetype)?.column(ty).is_none() => return Ok(None),
+            None => self.edge(from.archetype, ty, None)?,
+        };
+        self.move_entity(entity, from, edge.to)?;
+        // The column of the removed type is the one left behind.
+        let column = self.stores.column_mut::<T>(edge.at);
+        debug_assert!(column.is_some(), "the source has a column of the type");
+        let taken = column.and_then(|column| column.swap_remove(from.row()));
+        debug_assert!(self.is_aligned(from.archetype), "every column lost its row");
+        Ok(taken.map(|(value, _, _)| value))
     }
 
     /// The component of type `T` of `entity`; `None` if the entity is not alive or has no such
@@ -596,9 +533,9 @@ impl World {
     #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let location = self.entities.location(entity)?;
-        self.archetypes
-            .get(location.archetype)?
-            .get::<T>(location.row)
+        let table = self.archetypes.get(index(location.archetype))?;
+        let column = self.stores.column::<T>(table.column(TypeId::of::<T>())?)?;
+        column.values().get(location.row())
     }
 
     /// A mutable reference to the component of type `T` of `entity`; `None` if the entity is
@@ -623,9 +560,13 @@ impl World {
     pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
         let location = self.entities.location(entity)?;
         let tick = self.next_tick();
-        self.archetypes
-            .get_mut(location.archetype)?
-            .get_mut::<T>(location.row, tick)
+        let table = self.archetypes.get(index(location.archetype))?;
+        let column = self
+            .stores
+            .column_mut::<T>(table.column(TypeId::of::<T>())?)?;
+        let (value, changed) = column.get_mut(location.row())?;
+        *changed = tick;
+        Some(value)
     }
 
     /// Stores the resource `value`; returns the previous resource of this type, if any.
@@ -717,9 +658,9 @@ impl World {
         &mut self.resources
     }
 
-    /// The tables and the resources at once, to lend columns (DECISIONS #18).
-    pub(crate) fn lend_parts(&mut self) -> (&mut [Archetype], &mut Resources) {
-        (&mut self.archetypes, &mut self.resources)
+    /// The stores and the resources at once, to lend columns (DECISIONS #18).
+    pub(crate) fn lend_parts(&mut self) -> (&mut Stores, &mut Resources) {
+        (&mut self.stores, &mut self.resources)
     }
 
     /// The archetype tables, indexed by archetype id. Tables are only ever appended.
@@ -727,107 +668,161 @@ impl World {
         &self.archetypes
     }
 
-    /// The archetype tables, mutably (rows only: the set of tables does not change).
-    pub(crate) fn archetypes_mut(&mut self) -> &mut [Archetype] {
-        &mut self.archetypes
+    pub(crate) const fn stores(&self) -> &Stores {
+        &self.stores
     }
 
-    /// Records the new location of a moved entity and of the entity that took its old row.
-    fn settle(&mut self, entity: Entity, to: Location, swapped: Option<Entity>, from: Location) {
-        let relocated = self.entities.relocate(entity, to);
+    /// The archetype tables and, mutably, the columns of all of them.
+    pub(crate) fn table_parts(&mut self) -> (&[Archetype], &mut Stores) {
+        (&self.archetypes, &mut self.stores)
+    }
+
+    fn table(&self, id: u32) -> Result<&Archetype, EcsError> {
+        self.archetypes
+            .get(index(id))
+            .ok_or(EcsError::CapacityExhausted)
+    }
+
+    /// Whether the columns of table `id` are parallel to its entities (a debug check).
+    fn is_aligned(&self, id: u32) -> bool {
+        self.archetypes
+            .get(index(id))
+            .is_some_and(|table| table.is_aligned(&self.stores))
+    }
+
+    /// Creates an entity in the next row of table `to`, whose columns the caller fills: room for
+    /// the row is reserved.
+    fn place(&mut self, to: u32) -> Result<Entity, EcsError> {
+        let table = self
+            .archetypes
+            .get_mut(index(to))
+            .ok_or(EcsError::CapacityExhausted)?;
+        table.reserve_row(&mut self.stores)?;
+        let entity = self.entities.alloc(Location::new(to, table.len())?)?;
+        table.push_entity(entity);
+        Ok(entity)
+    }
+
+    /// Moves `entity` from `from` to the next row of table `to` with the components both tables
+    /// have, and returns that row. The caller fills the other columns of `to` (room for the row
+    /// is reserved) and empties those of the source.
+    fn move_entity(&mut self, entity: Entity, from: Location, to: u32) -> Result<usize, EcsError> {
+        let (source, dest) = two_mut(&mut self.archetypes, index(from.archetype), index(to))
+            .ok_or(EcsError::NoSuchEntity { entity })?;
+        dest.reserve_row(&mut self.stores)?;
+        let row = dest.len();
+        let location = Location::new(to, row)?;
+        // Nothing can fail from here on: the room is reserved.
+        let left = source.move_row(from.row(), dest, &mut self.stores);
+        debug_assert!(left <= 1, "only a removed type is left behind");
+        dest.push_entity(entity);
+        let swapped = source.swap_remove_entity(from.row());
+        let relocated = self.entities.relocate(entity, location);
         debug_assert!(relocated, "{entity} is alive");
         if let Some(moved) = swapped {
             let relocated = self.entities.relocate(moved, from);
             debug_assert!(relocated, "{moved} is alive");
         }
+        Ok(row)
     }
 
-    /// The archetype reached from `source` by adding (`add` is the new column's constructor)
-    /// or removing the component type `ty`; created if it does not exist yet.
-    fn target(
-        &mut self,
-        source: usize,
-        ty: TypeId,
-        add: Option<fn() -> Box<dyn Column>>,
-    ) -> Result<usize, EcsError> {
-        let oom = |_| EcsError::OutOfMemory {
-            entities: self.entities.len(),
-        };
-        let table = self
-            .archetypes
-            .get(source)
-            .ok_or(EcsError::CapacityExhausted)?;
-        let cached = match add {
-            Some(_) => table.add_edge(ty),
-            None => table.remove_edge(ty),
-        };
-        if let Some(target) = cached {
-            return Ok(target);
-        }
+    /// Writes `bundle` into `row` of the table its transition `edge` reached.
+    fn write_bundle<B: Bundle>(&mut self, bundle: B, edge: BundleEdge, row: usize, tick: u64) {
+        let columns = self.bundle_columns.get(edge.columns..).unwrap_or(&[]);
+        bundle.write(&mut BundleRow::new(&mut self.stores, columns, row, tick));
+    }
 
+    /// The transition from `source` by adding (`add` is the constructor of the type's store) or
+    /// removing the component type `ty`, which the table must have; the table reached is created
+    /// if it does not exist yet.
+    fn edge(
+        &mut self,
+        source: u32,
+        ty: TypeId,
+        add: Option<fn() -> Box<dyn Store>>,
+    ) -> Result<Edge, EcsError> {
+        let table = self.table(source)?;
+        if let Some(edge) = table.edge(add.is_some(), ty) {
+            return Ok(edge);
+        }
+        match table.column(ty) {
+            // Not cached: replacing a component does not allocate.
+            Some(at) if add.is_some() => Ok(Edge { to: source, at }),
+            present => self.find_edge(source, ty, add, present),
+        }
+    }
+
+    /// The part of [`edge`](Self::edge) that runs once per transition: finds and caches it.
+    #[cold]
+    fn find_edge(
+        &mut self,
+        source: u32,
+        ty: TypeId,
+        add: Option<fn() -> Box<dyn Store>>,
+        removed: Option<ColumnAt>,
+    ) -> Result<Edge, EcsError> {
+        let entities = self.entities.len();
+        let oom = |_| EcsError::OutOfMemory { entities };
+        let table = self.table(source)?;
         let mut types = Vec::new();
         types
             .try_reserve_exact(table.types().len().saturating_add(1))
             .map_err(oom)?;
         types.extend(table.types().iter().copied().filter(|t| *t != ty));
-        let position = if add.is_some() {
-            let position = types.partition_point(|t| *t < ty);
-            types.insert(position, ty);
-            Some(position)
-        } else {
-            None
-        };
-
-        let target = match self.by_types.get(types.as_slice()) {
-            Some(&target) => target,
+        if add.is_some() {
+            types.insert(types.partition_point(|t| *t < ty), ty);
+        }
+        let to = match self.by_types.get(types.as_slice()) {
+            Some(&to) => to,
             None => {
-                let mut columns: Vec<Box<dyn Column>> = Vec::new();
-                columns.try_reserve_exact(types.len()).map_err(oom)?;
-                columns.extend(
-                    table
-                        .types()
-                        .iter()
-                        .zip(table.columns())
-                        .filter(|(t, _)| **t != ty)
-                        .map(|(_, column)| column.empty()),
-                );
-                if let (Some(position), Some(new)) = (position, add) {
-                    columns.insert(position, new());
+                if let Some(new) = add {
+                    self.stores
+                        .ensure(ty, new)
+                        .ok_or(EcsError::OutOfMemory { entities })?;
                 }
-                self.push_archetype(types, columns)?
+                self.push_archetype(types)?
             }
         };
-        if let Some(table) = self.archetypes.get_mut(source) {
-            table.cache_edge(add.is_some(), ty, target);
+        let at = match removed {
+            Some(at) => at,
+            None => self
+                .table(to)?
+                .column(ty)
+                .ok_or(EcsError::CapacityExhausted)?,
+        };
+        let edge = Edge { to, at };
+        if let Some(table) = self.archetypes.get_mut(index(source)) {
+            table.cache_edge(add.is_some(), ty, edge);
         }
-        Ok(target)
+        Ok(edge)
     }
 
     /// Creates the archetype of entities without components if the world has none yet.
     fn ensure_empty_table(&mut self) -> Result<(), EcsError> {
         if self.archetypes.is_empty() {
-            let created = self.push_archetype(Vec::new(), Vec::new())?;
+            let created = self.push_archetype(Vec::new())?;
             debug_assert_eq!(created, EMPTY);
         }
         Ok(())
     }
 
-    /// The archetype reached from `source` by inserting a bundle `B` (`source` itself if it
-    /// already has every type); created if it does not exist yet (DECISIONS #35).
-    fn bundle_target<B: Bundle>(&mut self, source: usize) -> Result<usize, EcsError> {
-        let key = TypeId::of::<B>();
+    /// The transition from `source` by inserting a bundle `B`; the table reached is created if it
+    /// does not exist yet (DECISIONS #35).
+    fn bundle_edge<B: Bundle>(&mut self, source: u32) -> Result<BundleEdge, EcsError> {
+        match self.table(source)?.bundle_edge(TypeId::of::<B>()) {
+            Some(edge) => Ok(edge),
+            None => self.find_bundle_edge::<B>(source),
+        }
+    }
+
+    /// The part of [`bundle_edge`](Self::bundle_edge) that runs once per transition.
+    #[cold]
+    fn find_bundle_edge<B: Bundle>(&mut self, source: u32) -> Result<BundleEdge, EcsError> {
         let entities = self.entities.len();
         let oom = |_| EcsError::OutOfMemory { entities };
-        let table = self
-            .archetypes
-            .get(source)
-            .ok_or(EcsError::CapacityExhausted)?;
-        if let Some(target) = table.bundle_edge(key) {
-            return Ok(target);
-        }
-
         let info = BundleInfo::of::<B>(entities)?;
-        // The union of two sorted, unique lists.
+        let table = self.table(source)?;
+        // The union of a sorted, unique list and the bundle's types.
         let mut types = Vec::new();
         types
             .try_reserve_exact(table.types().len().saturating_add(B::COUNT))
@@ -839,46 +834,69 @@ impl World {
             }
         }
 
-        let target = if types.as_slice() == table.types() {
+        let to = if types.as_slice() == table.types() {
             source
-        } else if let Some(&target) = self.by_types.get(types.as_slice()) {
-            target
+        } else if let Some(&to) = self.by_types.get(types.as_slice()) {
+            to
         } else {
-            let mut columns: Vec<Box<dyn Column>> = Vec::new();
-            columns.try_reserve_exact(types.len()).map_err(oom)?;
-            for ty in &types {
-                let column = match table.types().binary_search(ty) {
-                    Ok(i) => table.columns().get(i).map(|column| column.empty()),
-                    Err(_) => info
-                        .components()
-                        .find(|(t, _)| t == ty)
-                        .map(|(_, new)| new()),
-                };
-                columns.push(column.ok_or(EcsError::CapacityExhausted)?);
+            for (ty, new) in info.components() {
+                self.stores
+                    .ensure(ty, new)
+                    .ok_or(EcsError::OutOfMemory { entities })?;
             }
-            self.push_archetype(types, columns)?
+            self.push_archetype(types)?
         };
-        if let Some(table) = self.archetypes.get_mut(source) {
-            table.cache_bundle_edge(key, target);
+
+        // The list of columns is needed to write the bundle, so it is kept with the transition.
+        self.bundle_columns.try_reserve(B::COUNT).map_err(oom)?;
+        if !self
+            .archetypes
+            .get_mut(index(source))
+            .is_some_and(Archetype::reserve_bundle_edge)
+        {
+            return Err(EcsError::OutOfMemory { entities });
         }
-        Ok(target)
+        let columns = self.bundle_columns.len();
+        let target = self
+            .archetypes
+            .get(index(to))
+            .ok_or(EcsError::CapacityExhausted)?;
+        self.bundle_columns
+            .extend(info.components().filter_map(|(ty, _)| target.column(ty)));
+        debug_assert_eq!(self.bundle_columns.len(), columns.saturating_add(B::COUNT));
+        let edge = BundleEdge { to, columns };
+        if let Some(table) = self.archetypes.get_mut(index(source)) {
+            table.cache_bundle_edge(TypeId::of::<B>(), edge);
+        }
+        Ok(edge)
     }
 
-    /// Adds an archetype table for `types` (sorted, unique) and returns its id.
-    fn push_archetype(
-        &mut self,
-        types: Vec<TypeId>,
-        columns: Vec<Box<dyn Column>>,
-    ) -> Result<usize, EcsError> {
-        let oom = |_| EcsError::OutOfMemory {
-            entities: self.entities.len(),
-        };
-        let id = self.archetypes.len();
+    /// Adds an archetype table for `types` (sorted, unique), each of which has a store, and
+    /// returns its id.
+    fn push_archetype(&mut self, types: Vec<TypeId>) -> Result<u32, EcsError> {
+        let entities = self.entities.len();
+        let oom = |_| EcsError::OutOfMemory { entities };
+        let id = u32::try_from(self.archetypes.len())
+            .ok()
+            .filter(|id| *id != FREE)
+            .ok_or(EcsError::CapacityExhausted)?;
         self.archetypes.try_reserve(1).map_err(oom)?;
         self.by_types.try_reserve(1).map_err(oom)?;
         let mut key = Vec::new();
         key.try_reserve_exact(types.len()).map_err(oom)?;
         key.extend_from_slice(&types);
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(types.len()).map_err(oom)?;
+        for ty in &types {
+            let at = self.stores.reserve_table(*ty, entities)?;
+            columns.push(at);
+        }
+        // Nothing can fail from here on.
+        for at in &columns {
+            if let Some(store) = self.stores.get_mut(at.store) {
+                store.push_table();
+            }
+        }
         self.by_types.insert(key, id);
         self.archetypes.push(Archetype::new(types, columns));
         Ok(id)
@@ -1004,7 +1022,7 @@ mod tests {
             world.insert_bundle(a, (Marker,)),
             Err(EcsError::NoSuchEntity { entity: a })
         );
-        assert!(world.archetypes.iter().all(Archetype::is_aligned));
+        assert!(world.archetypes.iter().all(|t| t.is_aligned(&world.stores)));
     }
 
     #[test]

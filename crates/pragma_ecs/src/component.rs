@@ -1,7 +1,7 @@
-//! Components and their type-erased columns (DECISIONS #8, #9, #27).
+//! Components and their columns (DECISIONS #8, #27).
 
-use std::any::Any;
 use std::collections::TryReserveError;
+use std::mem;
 
 /// Data attached to an entity.
 ///
@@ -27,16 +27,6 @@ pub trait Component: Send + Sync + 'static {}
 
 impl<T: Send + Sync + 'static> Component for T {}
 
-/// The change ticks of the rows of one column: when each component was added to its entity and
-/// when it was last changed (DECISIONS #27). Internal; visible only because query machinery
-/// names it.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct Ticks<'a> {
-    pub(crate) added: &'a [u64],
-    pub(crate) changed: &'a [u64],
-}
-
 /// The rows of one component type in one table: the values and, parallel to them, their added
 /// and changed ticks in two separate vectors, so that a write touches only the changed ticks
 /// (DECISIONS #27). Internal; visible only because query machinery names it.
@@ -59,19 +49,24 @@ impl<T> Default for ColumnData<T> {
 }
 
 impl<T> ColumnData<T> {
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
-    }
-
     pub(crate) fn values(&self) -> &[T] {
         &self.values
     }
 
-    pub(crate) fn ticks(&self) -> Ticks<'_> {
-        Ticks {
-            added: &self.added,
-            changed: &self.changed,
-        }
+    /// The tick at which every row was added.
+    pub(crate) fn added(&self) -> &[u64] {
+        &self.added
+    }
+
+    /// The tick at which every row was last changed.
+    pub(crate) fn changed(&self) -> &[u64] {
+        &self.changed
+    }
+
+    /// The row count, if the values and both tick columns agree on it (a debug check).
+    pub(crate) fn aligned_len(&self) -> Option<usize> {
+        let rows = self.values.len();
+        (self.added.len() == rows && self.changed.len() == rows).then_some(rows)
     }
 
     /// The values and their changed ticks at once, both mutably.
@@ -85,11 +80,53 @@ impl<T> ColumnData<T> {
     }
 
     /// Appends a row added at `added` and changed at `changed`. Callers reserve the room first
-    /// (`Column::reserve_rows`).
+    /// ([`reserve_row`](Self::reserve_row)).
     pub(crate) fn push(&mut self, value: T, added: u64, changed: u64) {
         self.values.push(value);
         self.added.push(added);
         self.changed.push(changed);
+    }
+
+    /// Writes `value` at `row`: replaces the component there (changed at `tick`) and returns it
+    /// or, if the column does not reach `row` yet, appends it (added and changed at `tick`;
+    /// callers reserve the room first).
+    pub(crate) fn put(&mut self, row: usize, value: T, tick: u64) -> Option<T> {
+        match self.get_mut(row) {
+            Some((slot, changed)) => {
+                *changed = tick;
+                Some(mem::replace(slot, value))
+            }
+            None => {
+                debug_assert_eq!(
+                    self.values.len(),
+                    row,
+                    "a new component goes to the next row"
+                );
+                self.push(value, tick, tick);
+                None
+            }
+        }
+    }
+
+    /// Reserves room for one more row; returns how many rows fit without growing.
+    pub(crate) fn reserve_row(&mut self) -> Result<usize, TryReserveError> {
+        reserve_staggered(&mut self.values, 1)?;
+        reserve_staggered(&mut self.added, 1)?;
+        reserve_staggered(&mut self.changed, 1)?;
+        let ticks = self.added.capacity().min(self.changed.capacity());
+        Ok(self.values.capacity().min(ticks))
+    }
+
+    /// Moves `row` with its ticks to the end of `dest`; the last row takes its place. `false`
+    /// (nothing changed) if `row` is out of range. Does not allocate if `dest` has room.
+    pub(crate) fn move_row(&mut self, row: usize, dest: &mut Self) -> bool {
+        match self.swap_remove(row) {
+            Some((value, added, changed)) => {
+                dest.push(value, added, changed);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Removes `row` and returns its value and ticks (the last row takes its place).
@@ -100,74 +137,6 @@ impl<T> ColumnData<T> {
         let added = self.added.swap_remove(row);
         let changed = self.changed.swap_remove(row);
         Some((self.values.swap_remove(row), added, changed))
-    }
-}
-
-/// One column of an archetype table: a [`ColumnData<T>`] behind a trait object, so that a table
-/// can hold columns of different types without `unsafe` (DECISIONS #9). Typed access is a
-/// single `downcast` per column; the rows are a plain `Vec<T>` plus their ticks.
-pub(crate) trait Column: Send + Sync {
-    fn as_any(&self) -> &dyn Any;
-
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-
-    /// An empty column of the same type. Allocates only the (fixed-size) box.
-    fn empty(&self) -> Box<dyn Column>;
-
-    /// Reserves room for `additional` more rows (`Vec::try_reserve`).
-    fn reserve_rows(&mut self, additional: usize) -> Result<(), TryReserveError>;
-
-    /// The change ticks of every row.
-    fn ticks(&self) -> Ticks<'_>;
-
-    /// Drops the value at `row`, moving the last row into its place. `false` if out of range.
-    fn swap_remove_drop(&mut self, row: usize) -> bool;
-
-    /// Moves the value at `row` and its ticks to the end of `dst`, moving the last row into its
-    /// place. `false` (nothing changed) if `row` is out of range or `dst` holds another type.
-    ///
-    /// Does not allocate if `dst` has room reserved.
-    fn swap_remove_into(&mut self, row: usize, dst: &mut dyn Column) -> bool;
-}
-
-impl<T: Component> Column for ColumnData<T> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn empty(&self) -> Box<dyn Column> {
-        Box::new(Self::default())
-    }
-
-    fn reserve_rows(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        reserve_staggered(&mut self.values, additional)?;
-        reserve_staggered(&mut self.added, additional)?;
-        reserve_staggered(&mut self.changed, additional)
-    }
-
-    fn ticks(&self) -> Ticks<'_> {
-        ColumnData::ticks(self)
-    }
-
-    fn swap_remove_drop(&mut self, row: usize) -> bool {
-        self.swap_remove(row).is_some()
-    }
-
-    fn swap_remove_into(&mut self, row: usize, dst: &mut dyn Column) -> bool {
-        let Some(dst) = dst.as_any_mut().downcast_mut::<Self>() else {
-            return false;
-        };
-        match self.swap_remove(row) {
-            Some((value, added, changed)) => {
-                dst.push(value, added, changed);
-                true
-            }
-            None => false,
-        }
     }
 }
 
@@ -220,39 +189,25 @@ fn grow_staggered<U>(vec: &mut Vec<U>, additional: usize) -> Result<(), TryReser
 mod tests {
     use super::*;
 
-    fn column(values: &[u32]) -> ColumnData<u32> {
-        let mut column = ColumnData::default();
-        for (tick, value) in (1..).zip(values) {
-            column.push(*value, tick, tick.saturating_mul(10));
-        }
-        column
-    }
-
     #[test]
-    fn moves_between_columns_of_the_same_type_only() {
-        let mut src = column(&[1, 2, 3]);
-        let mut dst = src.empty();
-        let mut wrong: Box<dyn Column> = Box::new(ColumnData::<u64>::default());
-
-        assert!(!src.swap_remove_into(0, wrong.as_mut()));
-        assert!(!src.swap_remove_into(3, dst.as_mut()));
-        assert!(src.swap_remove_into(0, dst.as_mut()));
+    fn rows_move_with_their_ticks() {
+        let mut src = ColumnData::default();
+        for (tick, value) in [(1, 1_u32), (2, 2), (3, 3)] {
+            src.push(value, tick, tick * 10);
+        }
+        let mut dst = ColumnData::default();
+        assert!(!src.move_row(3, &mut dst));
+        assert!(src.move_row(0, &mut dst));
         assert_eq!(src.values(), [3, 2]);
-        assert_eq!(
-            (src.ticks().added, src.ticks().changed),
-            (&[3, 2][..], &[30, 20][..])
-        );
-        let moved = dst.as_any().downcast_ref::<ColumnData<u32>>().unwrap();
-        assert_eq!(moved.values(), [1]);
-        assert_eq!(
-            (dst.ticks().added, dst.ticks().changed),
-            (&[1][..], &[10][..])
-        );
+        assert_eq!((src.added(), src.changed()), (&[3, 2][..], &[30, 20][..]));
+        assert_eq!(dst.values(), [1]);
+        assert_eq!((dst.added(), dst.changed()), (&[1][..], &[10][..]));
 
-        assert!(src.swap_remove_drop(1));
-        assert!(!src.swap_remove_drop(1));
-        assert_eq!(src.values(), [3]);
-        assert_eq!(src.len(), 1);
+        assert_eq!(src.put(1, 7, 40), Some(2));
+        assert_eq!((src.added(), src.changed()), (&[3, 2][..], &[30, 40][..]));
+        assert!(src.reserve_row().unwrap() > 2);
+        assert_eq!(src.put(2, 8, 50), None);
+        assert_eq!(src.aligned_len(), Some(3));
     }
 
     #[test]

@@ -543,7 +543,7 @@ impl Schedule {
     /// registered first is returned, and only that system's deferred commands are discarded.
     /// [`EcsError::CommandFailed`] if applying deferred commands or events failed (the rest is
     /// discarded, DECISIONS #25). A pool failure is [`EcsError::Job`];
-    /// [`EcsError::OutOfMemory`] if the lending slots or the world's list of event types cannot
+    /// [`EcsError::OutOfMemory`] if the systems' table caches or the world's list of event types cannot
     /// grow (nothing ran). The schedule and
     /// the world stay usable after any error.
     pub fn run(&mut self, world: &mut World, pool: &ThreadPool) -> Result<(), EcsError> {
@@ -561,8 +561,11 @@ impl Schedule {
         for event in &self.events {
             event.ensure(world)?;
         }
+        for system in &self.systems {
+            lock(&system.cell).system.prepare(world)?;
+        }
         for lender in &self.lenders {
-            lender.prepare(world)?;
+            lender.prepare(world);
         }
         world.begin_frame(self.systems.len());
 

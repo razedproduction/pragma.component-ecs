@@ -222,6 +222,7 @@ mod lend;
 mod query;
 mod resource;
 mod schedule;
+mod store;
 mod system;
 mod world;
 

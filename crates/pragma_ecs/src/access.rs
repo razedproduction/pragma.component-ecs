@@ -6,7 +6,8 @@ use std::fmt;
 use pragma_core::graph::TaskConfig;
 
 use crate::event::EventType;
-use crate::lend::{Columns, Lender};
+use crate::lend::Lender;
+use crate::store::Columns;
 use crate::{Component, EcsError, Event, Resource};
 
 /// How a query or a system uses a component or resource type.
@@ -276,6 +277,11 @@ impl Access {
             .iter()
             .chain(&self.resources)
             .fold(task, |task, e| (e.declare)(task, e.kind))
+    }
+
+    /// The component types used.
+    pub(crate) fn components(&self) -> impl ExactSizeIterator<Item = TypeId> + '_ {
+        self.components.iter().map(|e| e.ty)
     }
 
     /// The lenders of the component columns used.

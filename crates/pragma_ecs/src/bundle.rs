@@ -3,10 +3,11 @@
 
 use std::any::{TypeId, type_name};
 use std::fmt;
+use std::slice;
 
 use crate::EcsError;
-use crate::archetype::Archetype;
-use crate::component::{Column, ColumnData, Component};
+use crate::component::Component;
+use crate::store::{ColumnAt, Store, Stores, new_store};
 
 mod sealed {
     /// Keeps [`Bundle`](super::Bundle) closed: its machinery is internal (DECISIONS #35).
@@ -57,13 +58,14 @@ pub trait Bundle: Sealed + Send + Sync + 'static {
     #[doc(hidden)]
     fn describe(info: &mut BundleInfo);
 
-    /// Writes every component into `row`.
+    /// Writes every component into `row`, then drops the replaced ones: if that panics, the row
+    /// is complete.
     #[doc(hidden)]
     fn write(self, row: &mut BundleRow<'_>);
 }
 
-/// One component type of a bundle: its id, name and an empty column of it.
-type Entry = (TypeId, &'static str, fn() -> Box<dyn Column>);
+/// One component type of a bundle: its id, name and an empty store of it.
+type Entry = (TypeId, &'static str, fn() -> Box<dyn Store>);
 
 /// The component types of a bundle. Internal; visible only because [`Bundle`] names it.
 #[doc(hidden)]
@@ -81,7 +83,7 @@ impl fmt::Debug for BundleInfo {
 }
 
 impl BundleInfo {
-    /// The component types of `B`, sorted by type id and checked for duplicates.
+    /// The component types of `B` in tuple order, checked for duplicates.
     ///
     /// `entities` goes into [`EcsError::OutOfMemory`] if the list cannot be allocated.
     pub(crate) fn of<B: Bundle>(entities: usize) -> Result<Self, EcsError> {
@@ -90,39 +92,42 @@ impl BundleInfo {
             .try_reserve_exact(B::COUNT)
             .map_err(|_| EcsError::OutOfMemory { entities })?;
         B::describe(&mut info);
-        info.components.sort_unstable_by_key(|(ty, _, _)| *ty);
-        let duplicate = info.components.windows(2).find_map(|pair| match pair {
-            [(a, name, _), (b, _, _)] if a == b => Some(*name),
-            _ => None,
-        });
+        // The duplicate reported is the first in type order.
+        let mut duplicate: Option<&Entry> = None;
+        let mut rest = info.components.as_slice();
+        while let Some((entry, tail)) = rest.split_first() {
+            if tail.iter().any(|(ty, _, _)| *ty == entry.0)
+                && duplicate.is_none_or(|(ty, _, _)| entry.0 < *ty)
+            {
+                duplicate = Some(entry);
+            }
+            rest = tail;
+        }
         match duplicate {
-            Some(component) => Err(EcsError::DuplicateComponent { component }),
+            Some((_, component, _)) => Err(EcsError::DuplicateComponent { component }),
             None => Ok(info),
         }
     }
 
-    /// The component types with their column constructors, sorted (after [`of`](Self::of)).
-    pub(crate) fn components(&self) -> impl Iterator<Item = (TypeId, fn() -> Box<dyn Column>)> {
+    /// The component types with their store constructors, in tuple order.
+    pub(crate) fn components(&self) -> impl Iterator<Item = (TypeId, fn() -> Box<dyn Store>)> {
         self.components.iter().map(|(ty, _, new)| (*ty, *new))
     }
 
     /// Adds the component type `T`. Does not allocate if room was reserved.
     pub(crate) fn push<T: Component>(&mut self) {
         self.components
-            .push((TypeId::of::<T>(), type_name::<T>(), new_column::<T>));
+            .push((TypeId::of::<T>(), type_name::<T>(), new_store::<T>));
     }
-}
-
-/// An empty column of `T`.
-pub(crate) fn new_column<T: Component>() -> Box<dyn Column> {
-    Box::new(ColumnData::<T>::default())
 }
 
 /// The row of a table a bundle is written into. Internal; visible only because [`Bundle`]
 /// names it.
 #[doc(hidden)]
 pub struct BundleRow<'a> {
-    table: &'a mut Archetype,
+    stores: &'a mut Stores,
+    /// The columns of the bundle's types, in tuple order.
+    columns: slice::Iter<'a, ColumnAt>,
     row: usize,
     tick: u64,
 }
@@ -136,16 +141,31 @@ impl fmt::Debug for BundleRow<'_> {
 }
 
 impl<'a> BundleRow<'a> {
-    /// The row `row` of `table`, written at `tick`. Every column of the bundle's types must
-    /// have room for one more row, or already hold the row.
-    pub(crate) const fn new(table: &'a mut Archetype, row: usize, tick: u64) -> Self {
-        Self { table, row, tick }
+    /// The row `row` of a table whose columns of the bundle's types are `columns` (in tuple
+    /// order), written at `tick`. Each column must hold the row or have room for it as its next.
+    pub(crate) fn new(
+        stores: &'a mut Stores,
+        columns: &'a [ColumnAt],
+        row: usize,
+        tick: u64,
+    ) -> Self {
+        Self {
+            stores,
+            columns: columns.iter(),
+            row,
+            tick,
+        }
     }
 
-    /// Writes `value`: replaces the component of the row (a change) or appends it (added).
-    pub(crate) fn put<T: Component>(&mut self, value: T) {
-        let written = self.table.put_component(self.row, value, self.tick);
-        debug_assert!(written, "the table has a column of every bundle type");
+    /// Writes the bundle's next component: replaces the component of the row (a change) and
+    /// returns it, or appends it (added).
+    pub(crate) fn put<T: Component>(&mut self, value: T) -> Option<T> {
+        let column = self
+            .columns
+            .next()
+            .and_then(|at| self.stores.column_mut::<T>(*at));
+        debug_assert!(column.is_some(), "the table has a column of every type");
+        column?.put(self.row, value, self.tick)
     }
 }
 
@@ -171,7 +191,8 @@ macro_rules! bundle {
             #[allow(unused_variables)]
             fn write(self, row: &mut BundleRow<'_>) {
                 let ($($value,)*) = self;
-                $(row.put($value);)*
+                // Every value is written before the first replaced one is dropped.
+                let _replaced = ($(row.put($value),)*);
             }
         }
     };
@@ -199,10 +220,9 @@ mod tests {
     struct B;
 
     #[test]
-    fn types_are_sorted_and_duplicates_rejected() {
+    fn types_keep_their_order_and_duplicates_are_rejected() {
         let info = BundleInfo::of::<(B, A, u8)>(0).unwrap();
-        let mut expected = [TypeId::of::<A>(), TypeId::of::<B>(), TypeId::of::<u8>()];
-        expected.sort_unstable();
+        let expected = [TypeId::of::<B>(), TypeId::of::<A>(), TypeId::of::<u8>()];
         assert_eq!(
             info.components().map(|(ty, _)| ty).collect::<Vec<_>>(),
             expected

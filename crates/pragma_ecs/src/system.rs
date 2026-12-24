@@ -3,14 +3,12 @@
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
-use std::slice;
 
 use pragma_core::graph::TaskContext;
 use pragma_core::jobs::{Grain, ThreadPool};
 
 use crate::access::{Access, AccessKind};
-use crate::archetype::Archetype;
-use crate::query::{Plan, Rows, Tables, run};
+use crate::query::{Rows, Tables, run};
 use crate::{
     EcsError, Query, QueryData, QueryFilter, ReadOnlyQueryData, Res, ResMut, Resource, World,
 };
@@ -109,6 +107,13 @@ pub trait SystemParam: Sealed {
     /// Adds the parameter's access to the system's `access`.
     #[doc(hidden)]
     fn declare(access: &mut Access) -> Result<(), EcsError>;
+
+    /// Brings the parameter's caches up to date with `world` before a frame, so that running
+    /// out of memory for them is reported before any system runs.
+    #[doc(hidden)]
+    fn prepare(_state: &mut Self::State, _world: &World) -> Result<(), EcsError> {
+        Ok(())
+    }
 
     /// The parameter for one run of the system.
     #[doc(hidden)]
@@ -311,9 +316,8 @@ impl<'w, Q: QueryData, F: QueryFilter> View<'w, '_, Q, F> {
 
     fn rows(&mut self) -> Result<ViewIter<'_, Q, F>, EcsError> {
         self.prepare()?;
-        let (tables, mask) = self.lent();
         Ok(ViewIter {
-            rows: Rows::new(tables, mask),
+            rows: Rows::new(self.lent()),
         })
     }
 
@@ -322,35 +326,27 @@ impl<'w, Q: QueryData, F: QueryFilter> View<'w, '_, Q, F> {
         G: Fn(Q::Item<'a>) + Sync,
     {
         self.prepare()?;
-        let plan = Plan::new(self.world.archetypes(), self.query.matched(), grain);
+        let plan = self.query.plan(self.world, grain);
         let (pool, entities) = (self.pool, self.world.len());
-        let (tables, mask) = self.lent();
-        run::<Q, F, G>(tables, mask, plan, pool, &f, entities)
+        run(self.lent(), plan, pool, &f, entities)
     }
 
-    /// The matching tables in the columns lent to the system, and their row mask.
-    fn lent(&mut self) -> (Lent<'_, Q>, &[bool]) {
-        let query: &Query<Q, F> = self.query;
-        let tables = Lent {
-            tables: self.world.archetypes(),
-            ids: query.matched().iter(),
-            cursor: Q::cursor(&mut self.guard),
-            tick: self.ticks.this_run,
-        };
-        (tables, query.mask())
+    /// The matching tables, their columns in the stores lent to the system (DECISIONS #18).
+    fn lent(&mut self) -> Tables<'_, '_, Q, F> {
+        let cursor = Q::lent(&mut self.guard);
+        self.query
+            .tables(self.world.archetypes(), cursor, self.ticks.this_run)
     }
 
     /// Brings the archetype cache up to date and fills the row mask of a row filter from the
     /// lent tick columns: the filter's own guards, or the data's for a type it holds.
     fn prepare(&mut self) -> Result<(), EcsError> {
         self.query.update(self.world)?;
-        let (filter, guard) = (&self.filter, &self.guard);
-        self.query.fill_mask(
-            self.world.archetypes(),
-            self.ticks.last_run,
-            self.world.len(),
-            |id, ty| F::lent_ticks(filter, ty, id).or_else(|| Q::lent_ticks(guard, ty, id)),
-        )
+        if F::DENSE {
+            return Ok(());
+        }
+        let ticks = F::lent::<Q>(&self.filter, &self.guard);
+        self.query.fill_mask(self.world, self.ticks.last_run, ticks)
     }
 }
 
@@ -366,6 +362,10 @@ where
 
     fn init() -> Result<Self::State, EcsError> {
         Query::new()
+    }
+
+    fn prepare(state: &mut Self::State, world: &World) -> Result<(), EcsError> {
+        state.update(world)
     }
 
     fn declare(access: &mut Access) -> Result<(), EcsError> {
@@ -405,7 +405,7 @@ where
 /// # let _ = count;
 /// ```
 pub struct ViewIter<'a, Q: QueryData, F: QueryFilter = ()> {
-    rows: Rows<'a, 'a, Q, F, Lent<'a, Q>>,
+    rows: Rows<'a, 'a, Q, F>,
 }
 
 impl<Q: QueryData, F: QueryFilter> fmt::Debug for ViewIter<'_, Q, F> {
@@ -426,29 +426,6 @@ impl<'a, Q: QueryData, F: QueryFilter> Iterator for ViewIter<'a, Q, F> {
 
     fn fold<B, G: FnMut(B, Self::Item) -> B>(self, init: B, g: G) -> B {
         self.rows.fold(init, g)
-    }
-}
-
-/// The matching tables in the columns lent to a system (DECISIONS #18).
-struct Lent<'a, Q: QueryData> {
-    tables: &'a [Archetype],
-    ids: slice::Iter<'a, usize>,
-    cursor: Q::Cursor<'a>,
-    /// The change tick a write stamps.
-    tick: u64,
-}
-
-impl<'a, Q: QueryData> Tables<'a, Q> for Lent<'a, Q> {
-    #[inline(always)]
-    fn next_table(&mut self) -> Option<(usize, Option<Q::Slice<'a>>)> {
-        let &id = self.ids.next()?;
-        let entities = self.tables.get(id)?.entities();
-        let rows = Q::lent(&mut self.cursor, id, entities, self.tick);
-        Some((entities.len(), rows))
-    }
-
-    fn left(&self) -> usize {
-        self.ids.len()
     }
 }
 
@@ -570,6 +547,9 @@ impl fmt::Debug for Prepared {
 /// A type-erased system.
 #[doc(hidden)]
 pub trait RunSystem: Send {
+    /// Brings the parameters' caches up to date with `world` before a frame.
+    fn prepare(&mut self, world: &World) -> Result<(), EcsError>;
+
     /// Runs the system once.
     fn run(&mut self, env: Env<'_>) -> Result<(), BoxError>;
 
@@ -626,6 +606,12 @@ macro_rules! function_system {
 
             fn declare(access: &mut Access) -> Result<(), EcsError> {
                 $($param::declare(access)?;)*
+                Ok(())
+            }
+
+            fn prepare(state: &mut Self::State, world: &World) -> Result<(), EcsError> {
+                let ($($value,)*) = state;
+                $($param::prepare($value, world)?;)*
                 Ok(())
             }
 
@@ -690,6 +676,10 @@ macro_rules! function_system {
             Out: SystemOutput + 'static,
             $($param: SystemParam + 'static,)*
         {
+            fn prepare(&mut self, world: &World) -> Result<(), EcsError> {
+                <($($param,)*) as SystemParam>::prepare(&mut self.state, world)
+            }
+
             fn run(&mut self, env: Env<'_>) -> Result<(), BoxError> {
                 // Calling through a generic function lets the compiler pick the
                 // higher-ranked `FnMut` bound.

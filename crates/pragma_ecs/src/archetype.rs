@@ -1,36 +1,61 @@
 //! Archetype tables (DECISIONS #8): entities with the same component set share a table whose
-//! columns are parallel to its `entities` row list.
+//! columns are parallel to its `entities` row list. The columns themselves live in the stores of
+//! their component types (DECISIONS #46); a table holds their addresses.
+
+use std::any::TypeId;
+use std::slice;
 
 use crate::hash::TypeIdMap;
-use std::any::TypeId;
-
-use crate::component::{Column, ColumnData, Component, Ticks};
+use crate::store::{ColumnAt, Stores};
 use crate::{EcsError, Entity};
+
+/// The cached transition by adding or removing one component type.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Edge {
+    /// The table reached; the table itself if it already has the type that is added (never
+    /// cached).
+    pub(crate) to: u32,
+    /// The column of the type: in the table reached when adding, in the table left when removing.
+    pub(crate) at: ColumnAt,
+}
+
+/// The cached transition by inserting a bundle (DECISIONS #35).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BundleEdge {
+    /// The table reached; the table itself if it already has every type of the bundle.
+    pub(crate) to: u32,
+    /// Where the list of the bundle's columns in that table, in tuple order, starts in the
+    /// world's `bundle_columns`.
+    pub(crate) columns: usize,
+}
 
 pub(crate) struct Archetype {
     /// Component types, sorted and unique.
     types: Vec<TypeId>,
-    /// One column per entry of `types`, in the same order.
-    columns: Vec<Box<dyn Column>>,
+    /// The column of every entry of `types`, in the same order.
+    columns: Vec<ColumnAt>,
     /// The entity of every row.
     entities: Vec<Entity>,
+    /// How many rows fit without growing `entities` or a column.
+    room: usize,
     /// Cached transitions: the archetype reached by adding / removing one component type.
-    add_edges: TypeIdMap<TypeId, usize>,
-    remove_edges: TypeIdMap<TypeId, usize>,
-    /// Cached transitions by bundle type: the archetype reached by inserting the bundle
-    /// (DECISIONS #35). From the empty archetype, the table a bundle spawns into.
-    bundle_edges: TypeIdMap<TypeId, usize>,
+    add_edges: TypeIdMap<TypeId, Edge>,
+    remove_edges: TypeIdMap<TypeId, Edge>,
+    /// Cached transitions by bundle type. From the empty archetype, the table a bundle spawns
+    /// into.
+    bundle_edges: TypeIdMap<TypeId, BundleEdge>,
 }
 
 impl Archetype {
     /// A table for `types` (sorted, unique) with `columns` parallel to them.
-    pub(crate) fn new(types: Vec<TypeId>, columns: Vec<Box<dyn Column>>) -> Self {
+    pub(crate) fn new(types: Vec<TypeId>, columns: Vec<ColumnAt>) -> Self {
         debug_assert!(types.windows(2).all(|w| matches!(w, [a, b] if a < b)));
         debug_assert_eq!(types.len(), columns.len());
         Self {
             types,
             columns,
             entities: Vec::new(),
+            room: 0,
             add_edges: TypeIdMap::default(),
             remove_edges: TypeIdMap::default(),
             bundle_edges: TypeIdMap::default(),
@@ -39,10 +64,6 @@ impl Archetype {
 
     pub(crate) fn types(&self) -> &[TypeId] {
         &self.types
-    }
-
-    pub(crate) fn columns(&self) -> &[Box<dyn Column>] {
-        &self.columns
     }
 
     pub(crate) fn entities(&self) -> &[Entity] {
@@ -54,141 +75,85 @@ impl Archetype {
         self.entities.len()
     }
 
-    /// The component types, the columns (mutably) and the row entities at once, so that a query
-    /// can borrow several columns of the table (DECISIONS #13).
-    pub(crate) fn parts_mut(&mut self) -> (&[TypeId], &mut [Box<dyn Column>], &[Entity]) {
-        (&self.types, &mut self.columns, &self.entities)
+    /// The column of the type `ty`, if the table has one.
+    pub(crate) fn column(&self, ty: TypeId) -> Option<ColumnAt> {
+        let i = self.types.binary_search(&ty).ok()?;
+        self.columns.get(i).copied()
     }
 
-    pub(crate) fn has(&self, ty: TypeId) -> bool {
-        self.types.binary_search(&ty).is_ok()
-    }
-
-    pub(crate) fn get<T: Component>(&self, row: usize) -> Option<&T> {
-        let column = self.types.binary_search(&TypeId::of::<T>()).ok()?;
-        self.columns
-            .get(column)?
-            .as_any()
-            .downcast_ref::<ColumnData<T>>()?
-            .values()
-            .get(row)
-    }
-
-    /// The component of `T` at `row`, its changed tick stamped with `tick` (DECISIONS #28).
-    pub(crate) fn get_mut<T: Component>(&mut self, row: usize, tick: u64) -> Option<&mut T> {
-        let (value, changed) = self.column_mut::<T>()?.get_mut(row)?;
-        *changed = tick;
-        Some(value)
-    }
-
-    /// The whole column of `T`, to lend it to a frame (DECISIONS #18). Callers must not change
-    /// its length.
-    pub(crate) fn column_mut<T: Component>(&mut self) -> Option<&mut ColumnData<T>> {
-        let column = self.types.binary_search(&TypeId::of::<T>()).ok()?;
-        self.columns
-            .get_mut(column)?
-            .as_any_mut()
-            .downcast_mut::<ColumnData<T>>()
-    }
-
-    /// The change ticks of the column of type `ty`, if the table has one.
-    pub(crate) fn ticks(&self, ty: TypeId) -> Option<Ticks<'_>> {
-        let column = self.types.binary_search(&ty).ok()?;
-        Some(self.columns.get(column)?.ticks())
-    }
-
-    pub(crate) fn add_edge(&self, ty: TypeId) -> Option<usize> {
-        self.add_edges.get(&ty).copied()
-    }
-
-    pub(crate) fn remove_edge(&self, ty: TypeId) -> Option<usize> {
-        self.remove_edges.get(&ty).copied()
-    }
-
-    pub(crate) fn bundle_edge(&self, bundle: TypeId) -> Option<usize> {
-        self.bundle_edges.get(&bundle).copied()
-    }
-
-    /// Caches the transition by a bundle; skipped if out of memory, like
-    /// [`cache_edge`](Self::cache_edge).
-    pub(crate) fn cache_bundle_edge(&mut self, bundle: TypeId, target: usize) {
-        if self.bundle_edges.try_reserve(1).is_ok() {
-            self.bundle_edges.insert(bundle, target);
-        }
+    /// The cached transition by adding (`add`) or removing the component type `ty`.
+    pub(crate) fn edge(&self, add: bool, ty: TypeId) -> Option<Edge> {
+        let edges = if add {
+            &self.add_edges
+        } else {
+            &self.remove_edges
+        };
+        edges.get(&ty).copied()
     }
 
     /// Caches a transition. A cache is an optimization: running out of memory just skips it.
-    pub(crate) fn cache_edge(&mut self, add: bool, ty: TypeId, target: usize) {
+    pub(crate) fn cache_edge(&mut self, add: bool, ty: TypeId, edge: Edge) {
         let edges = if add {
             &mut self.add_edges
         } else {
             &mut self.remove_edges
         };
         if edges.try_reserve(1).is_ok() {
-            edges.insert(ty, target);
+            edges.insert(ty, edge);
         }
+    }
+
+    pub(crate) fn bundle_edge(&self, bundle: TypeId) -> Option<BundleEdge> {
+        self.bundle_edges.get(&bundle).copied()
+    }
+
+    /// Reserves room for the transition of one more bundle; `false` if out of memory.
+    pub(crate) fn reserve_bundle_edge(&mut self) -> bool {
+        self.bundle_edges.try_reserve(1).is_ok()
+    }
+
+    /// Caches the transition by a bundle; the room is reserved.
+    pub(crate) fn cache_bundle_edge(&mut self, bundle: TypeId, edge: BundleEdge) {
+        self.bundle_edges.insert(bundle, edge);
     }
 
     /// Reserves room for one more row in every column, so that the next push does not allocate.
-    pub(crate) fn reserve_row(&mut self) -> Result<(), EcsError> {
+    #[inline]
+    pub(crate) fn reserve_row(&mut self, stores: &mut Stores) -> Result<(), EcsError> {
+        if self.entities.len() < self.room {
+            return Ok(());
+        }
+        self.grow(stores)
+    }
+
+    /// The growth path of [`reserve_row`](Self::reserve_row): grows what is full.
+    #[cold]
+    fn grow(&mut self, stores: &mut Stores) -> Result<(), EcsError> {
         let entities = self.entities.len().saturating_add(1);
         let oom = |_| EcsError::OutOfMemory { entities };
         self.entities.try_reserve(1).map_err(oom)?;
-        for column in &mut self.columns {
-            column.reserve_rows(1).map_err(oom)?;
+        let mut room = self.entities.capacity();
+        for at in &self.columns {
+            if let Some(store) = stores.get_mut(at.store) {
+                room = room.min(store.reserve_row(at.slot).map_err(oom)?);
+            }
         }
+        self.room = room;
         Ok(())
     }
 
-    /// Appends a row for `entity` whose columns are already filled; returns its row.
-    ///
-    /// Callers reserve the room first ([`reserve_row`](Self::reserve_row)).
+    /// Appends a row for `entity`; returns its number. The caller reserves the room first
+    /// ([`reserve_row`](Self::reserve_row)) and fills the columns.
     pub(crate) fn push_entity(&mut self, entity: Entity) -> usize {
         let row = self.entities.len();
         self.entities.push(entity);
         row
     }
 
-    /// Pushes `value`, added at `tick`, into the column of `T`; `false` if the table has no such
-    /// column.
-    pub(crate) fn push_component<T: Component>(&mut self, value: T, tick: u64) -> bool {
-        match self.column_mut::<T>() {
-            Some(column) => {
-                column.push(value, tick, tick);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Writes `value` at `row` of the column of `T`: replaces the component there (stamped as
-    /// changed at `tick`) or, if the column does not reach `row` yet, appends it (added and
-    /// changed at `tick`; callers reserve the room first). `false` if the table has no such
-    /// column.
-    pub(crate) fn put_component<T: Component>(&mut self, row: usize, value: T, tick: u64) -> bool {
-        let Some(column) = self.column_mut::<T>() else {
-            return false;
-        };
-        match column.get_mut(row) {
-            Some((slot, changed)) => {
-                *slot = value;
-                *changed = tick;
-            }
-            None => {
-                debug_assert_eq!(column.len(), row, "a bundle writes the next row");
-                column.push(value, tick, tick);
-            }
-        }
-        true
-    }
-
     /// Whether every column has exactly one row per entity (a debug check).
-    pub(crate) fn is_aligned(&self) -> bool {
-        let rows = self.entities.len();
-        self.columns.iter().all(|column| {
-            let ticks = column.ticks();
-            ticks.added.len() == rows && ticks.changed.len() == rows
-        })
+    pub(crate) fn is_aligned(&self, stores: &Stores) -> bool {
+        let rows = Some(self.entities.len());
+        self.columns.iter().all(|at| stores.rows(*at) == rows)
     }
 
     /// Removes `row` from the entity list (the last row takes its place) and returns the entity
@@ -201,37 +166,66 @@ impl Archetype {
         self.entities.get(row).copied()
     }
 
-    /// Drops every component of `row` (the last row takes its place).
-    pub(crate) fn drop_row(&mut self, row: usize) {
-        for column in &mut self.columns {
-            let dropped = column.swap_remove_drop(row);
-            debug_assert!(dropped, "row {row} out of range");
+    /// Moves the components of `row` to the end of the columns of `dest` (room reserved): the
+    /// columns both tables have, the last row of each taking the place of `row`. One table must
+    /// have every type of the other; returns the number of columns of `self` left as they are.
+    /// The entity lists are left to the caller.
+    pub(crate) fn move_row(&self, row: usize, dest: &Self, stores: &mut Stores) -> usize {
+        // Both lists are in type order, so one pass pairs the columns by store.
+        let mut targets = dest.columns.iter();
+        let adding = dest.columns.len() > self.columns.len();
+        let mut left = 0_usize;
+        let mut target = targets.next();
+        for from in &self.columns {
+            while adding && target.is_some_and(|to| to.store != from.store) {
+                target = targets.next();
+            }
+            match target {
+                Some(to) if to.store == from.store => {
+                    let moved = stores
+                        .get_mut(from.store)
+                        .is_some_and(|store| store.move_row(from.slot, to.slot, row));
+                    debug_assert!(moved, "row {row} out of range");
+                    target = targets.next();
+                }
+                _ => left = left.saturating_add(1),
+            }
+        }
+        left
+    }
+}
+
+/// Drops the components of a row that is already gone from its table's entity list. If dropping
+/// one panics, the others are still removed, so the columns stay parallel (DECISIONS #46).
+pub(crate) struct DropRow<'a> {
+    stores: &'a mut Stores,
+    columns: slice::Iter<'a, ColumnAt>,
+    row: usize,
+}
+
+impl<'a> DropRow<'a> {
+    pub(crate) fn new(stores: &'a mut Stores, table: &'a Archetype, row: usize) -> Self {
+        Self {
+            stores,
+            columns: table.columns.iter(),
+            row,
         }
     }
 
-    /// Moves the components of `row` into `dst` (room reserved): columns present in both tables
-    /// are moved, the others are handed to `leftover` with their type. The last row of `self`
-    /// takes the place of `row`. The entity list is left to the caller.
-    pub(crate) fn move_row(
-        &mut self,
-        row: usize,
-        dst: &mut Self,
-        mut leftover: impl FnMut(TypeId, &mut dyn Column),
-    ) {
-        for (ty, column) in self.types.iter().zip(&mut self.columns) {
-            match dst
-                .types
-                .binary_search(ty)
-                .ok()
-                .and_then(|i| dst.columns.get_mut(i))
-            {
-                Some(target) => {
-                    let moved = column.swap_remove_into(row, target.as_mut());
-                    debug_assert!(moved, "row {row} out of range or column type mismatch");
-                }
-                None => leftover(*ty, column.as_mut()),
-            }
+    pub(crate) fn run(&mut self) {
+        while let Some(at) = self.columns.next() {
+            let dropped = self
+                .stores
+                .get_mut(at.store)
+                .is_some_and(|store| store.drop_row(at.slot, self.row));
+            debug_assert!(dropped, "row {} out of range", self.row);
         }
+    }
+}
+
+impl Drop for DropRow<'_> {
+    fn drop(&mut self) {
+        self.run();
     }
 }
 

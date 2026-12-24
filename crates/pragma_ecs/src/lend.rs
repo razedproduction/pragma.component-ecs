@@ -1,46 +1,17 @@
 //! Lending the world's columns to the frame graph for one frame (DECISIONS #18).
 //!
-//! Before a frame, the column of every table that has a component type `T` some system uses
-//! (its values and their change ticks) is swapped with an empty one kept in the graph resource
-//! [`Columns<T>`] (one slot per table). Systems borrow `Columns<T>` through the graph's
-//! per-resource lock, so systems with disjoint component access run in parallel without
-//! `unsafe`. After the frame the same swap puts every column back. Swapping moves six words per
-//! column and never allocates; the slots grow (`try_reserve`) only when new tables appear, before
-//! anything is swapped.
+//! Before a frame, the store of every component type some system uses ([`Columns<T>`]: its
+//! columns in every table) is swapped with an empty one kept in the graph resource of the same
+//! type. Systems borrow `Columns<T>` through the graph's per-resource lock, so systems with
+//! disjoint component access run in parallel without `unsafe`. After the frame the same swap puts
+//! the store back. A swap moves three words per component type, however many tables there are,
+//! and never allocates (DECISIONS #46).
 
 use std::any::TypeId;
-use std::fmt;
 use std::mem;
 
-use crate::component::ColumnData;
-use crate::{Component, EcsError, World};
-
-/// The columns of the component type `T` lent to the frame graph for one frame: the slot of a
-/// table is indexed by its archetype id, and tables without `T` keep an empty column.
-///
-/// Internal to the schedule; visible only because query machinery names it.
-#[doc(hidden)]
-pub struct Columns<T> {
-    tables: Vec<ColumnData<T>>,
-}
-
-impl<T> fmt::Debug for Columns<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Columns")
-            .field("tables", &self.tables.len())
-            .finish()
-    }
-}
-
-impl<T> Columns<T> {
-    pub(crate) fn tables(&self) -> &[ColumnData<T>] {
-        &self.tables
-    }
-
-    pub(crate) fn tables_mut(&mut self) -> &mut [ColumnData<T>] {
-        &mut self.tables
-    }
-}
+use crate::store::Columns;
+use crate::{Component, World};
 
 /// The world itself during a frame: its tables' types and entities, the lent columns empty.
 /// Every system reads it, so it never orders systems.
@@ -64,7 +35,7 @@ pub(crate) fn data_name(resource: String) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct Lender {
     pub(crate) ty: TypeId,
-    prepare: fn(&mut World) -> Result<(), EcsError>,
+    prepare: fn(&mut World),
     swap: fn(&mut World),
 }
 
@@ -77,10 +48,9 @@ impl Lender {
         }
     }
 
-    /// Makes sure `world` has a slot for every table. Nothing is lent yet; on an error nothing
-    /// changed but a possibly created empty [`Columns`] resource.
-    pub(crate) fn prepare(&self, world: &mut World) -> Result<(), EcsError> {
-        (self.prepare)(world)
+    /// Makes sure the graph resource exists. Nothing is lent yet.
+    pub(crate) fn prepare(&self, world: &mut World) {
+        (self.prepare)(world);
     }
 
     /// Lends the columns, or returns them if they are lent. Does not allocate.
@@ -89,34 +59,22 @@ impl Lender {
     }
 }
 
-fn prepare<T: Component>(world: &mut World) -> Result<(), EcsError> {
-    let entities = world.len();
-    let (tables, resources) = world.lend_parts();
+fn prepare<T: Component>(world: &mut World) {
+    let resources = world.resources_mut();
     if !resources.contains::<Columns<T>>() {
-        resources.insert(Columns::<T> { tables: Vec::new() });
+        resources.insert(Columns::<T>::default());
     }
-    if let Some(columns) = resources.get_mut::<Columns<T>>() {
-        let missing = tables.len().saturating_sub(columns.tables.len());
-        columns
-            .tables
-            .try_reserve(missing)
-            .map_err(|_| EcsError::OutOfMemory { entities })?;
-        columns
-            .tables
-            .resize_with(tables.len(), ColumnData::default);
-    }
-    Ok(())
 }
 
 fn swap<T: Component>(world: &mut World) {
-    let (tables, resources) = world.lend_parts();
-    let Some(columns) = resources.get_mut::<Columns<T>>() else {
-        return;
-    };
-    for (table, slot) in tables.iter_mut().zip(&mut columns.tables) {
-        if let Some(column) = table.column_mut::<T>() {
-            mem::swap(column, slot);
-        }
+    let (stores, resources) = world.lend_parts();
+    // Without a store no table has the type: the resource stays empty.
+    if let Some(store) = stores
+        .id(TypeId::of::<T>())
+        .and_then(|id| stores.typed_mut::<T>(id))
+        && let Some(lent) = resources.get_mut::<Columns<T>>()
+    {
+        mem::swap(store, lent);
     }
 }
 
@@ -132,12 +90,18 @@ mod tests {
         let e = world.spawn().unwrap();
         world.insert(e, Position(7)).unwrap();
         let lender = Lender::of::<Position>();
-        lender.prepare(&mut world).unwrap();
+        lender.prepare(&mut world);
 
         lender.swap(&mut world);
         assert!(world.get::<Position>(e).is_none(), "the column is lent");
         let lent = world.lend_parts().1.get_mut::<Columns<Position>>().unwrap();
-        assert_eq!(lent.tables().iter().map(ColumnData::len).sum::<usize>(), 1);
+        assert_eq!(
+            lent.tables()
+                .iter()
+                .map(|column| column.values().len())
+                .sum::<usize>(),
+            1
+        );
         assert!(format!("{lent:?}").starts_with("Columns"));
 
         lender.swap(&mut world);
