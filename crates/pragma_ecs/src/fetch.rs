@@ -306,6 +306,11 @@ pub trait QueryFilter: Sealed {
     #[doc(hidden)]
     fn ticks(world: &World) -> Self::Ticks<'_>;
 
+    /// Whether every row filter passes some row of a matching table, whose column numbers are the
+    /// next in `slots`: if not, no row passes the filter.
+    #[doc(hidden)]
+    fn may_pass(ticks: Self::Ticks<'_>, slots: &mut slice::Iter<'_, u32>, last_run: u64) -> bool;
+
     /// Clears the entries of `mask` (one per row of a matching table, whose column numbers are
     /// the next in `slots`) whose row fails the filter.
     #[doc(hidden)]
@@ -787,6 +792,16 @@ macro_rules! tuple_query {
             }
 
             #[inline(always)]
+            fn may_pass(
+                ticks: Self::Ticks<'_>,
+                slots: &mut slice::Iter<'_, u32>,
+                last_run: u64,
+            ) -> bool {
+                // No short circuit: every filter takes its numbers.
+                true $(& $name::may_pass(ticks.$index, slots, last_run))+
+            }
+
+            #[inline(always)]
             fn mask(
                 ticks: Self::Ticks<'_>,
                 slots: &mut slice::Iter<'_, u32>,
@@ -841,6 +856,10 @@ macro_rules! table_filter {
         fn locate(_: &SlotOf<'_>, _: &mut Vec<u32>) {}
 
         fn ticks(_: &World) -> Self::Ticks<'_> {}
+
+        fn may_pass((): (), _: &mut slice::Iter<'_, u32>, _: u64) -> bool {
+            true
+        }
 
         fn mask((): (), _: &mut slice::Iter<'_, u32>, _: u64, _: &mut [bool]) {}
 
@@ -966,6 +985,22 @@ macro_rules! tick_filter {
 
         fn ticks(world: &World) -> Self::Ticks<'_> {
             world.stores().columns::<T>()
+        }
+
+        #[inline(always)]
+        fn may_pass(
+            ticks: Self::Ticks<'_>,
+            slots: &mut slice::Iter<'_, u32>,
+            last_run: u64,
+        ) -> bool {
+            slots
+                .next()
+                .and_then(|slot| ticks.get(index(*slot)))
+                // No short circuit, so the loop vectorizes.
+                .is_some_and(|column| {
+                    let newer = |any, tick: &u64| any | (*tick > last_run);
+                    column.$which().iter().fold(false, newer)
+                })
         }
 
         #[inline(always)]

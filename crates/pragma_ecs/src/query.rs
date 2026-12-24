@@ -83,7 +83,7 @@ pub struct Query<Q: QueryData, F: QueryFilter = ()> {
     /// The matching tables in ascending order, [`STRIDE`](Self::STRIDE) numbers each: the table
     /// id, then its column numbers in the stores of `Q` and of `F`.
     matched: Vec<u32>,
-    /// For a row filter: the entries of `matched` for the tables where some row passes.
+    /// For a row filter: the entries of `matched` for the tables where some row may pass.
     passing: Vec<u32>,
     /// The world's change tick at the previous call (DECISIONS #27).
     last_run: u64,
@@ -432,7 +432,7 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
     }
 
     /// Fills the row mask of a row filter from the tick columns `ticks` and keeps the tables
-    /// where some row passes.
+    /// where some row may pass.
     pub(crate) fn fill_mask(
         &mut self,
         world: &World,
@@ -445,23 +445,19 @@ impl<Q: QueryData, F: QueryFilter> Query<Q, F> {
         self.passing.clear();
         self.passing.try_reserve(self.matched.len()).map_err(oom)?;
         for entry in Self::split(&self.matched) {
-            let rows = table_rows(world.archetypes(), entry);
-            if rows == 0 {
+            // After the table id and the columns of `Q`.
+            let mut slots = entry.iter();
+            slots.nth(Q::COLUMNS);
+            if !F::may_pass(ticks, &mut slots.clone(), last_run) {
                 continue;
             }
+            let rows = table_rows(world.archetypes(), entry);
             self.mask.try_reserve(rows).map_err(oom)?;
             let start = self.mask.len();
             self.mask.resize(start.saturating_add(rows), true);
             let segment = self.mask.get_mut(start..).unwrap_or_default();
-            // After the table id and the columns of `Q`.
-            let mut slots = entry.iter();
-            slots.nth(Q::COLUMNS);
             F::mask(ticks, &mut slots, last_run, segment);
-            if segment.contains(&true) {
-                self.passing.extend_from_slice(entry);
-            } else {
-                self.mask.truncate(start);
-            }
+            self.passing.extend_from_slice(entry);
         }
         Ok(())
     }
