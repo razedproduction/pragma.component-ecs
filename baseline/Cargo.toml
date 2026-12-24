@@ -23,6 +23,10 @@ criterion = "0.8.2"
 name = "baseline"
 harness = false
 
+[[bench]]
+name = "storage"
+harness = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
