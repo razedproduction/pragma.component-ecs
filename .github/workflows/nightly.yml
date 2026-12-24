@@ -57,6 +57,20 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts
 
+  # Data races in the storage and the parallel systems (DECISIONS #46). The standard library is
+  # built with the sanitizer too, or its synchronization would look like races.
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p pragma_ecs --test storage_parallel --test parallel --test schedule
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+
   baseline:
     name: Baseline benches (hecs, bevy_ecs)
     runs-on: ubuntu-latest
@@ -73,6 +87,7 @@ jobs:
         shell: bash
         run: |
           cargo bench --manifest-path baseline/Cargo.toml --bench baseline -- --warm-up-time 1 --measurement-time 3 --noplot
+          cargo bench --manifest-path baseline/Cargo.toml --bench storage -- --warm-up-time 0.5 --measurement-time 1 --noplot
           python3 - "$GITHUB_STEP_SUMMARY" <<'EOF'
           import json, pathlib, sys
           root = pathlib.Path("baseline/target/criterion")

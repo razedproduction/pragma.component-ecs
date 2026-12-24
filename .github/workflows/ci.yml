@@ -86,6 +86,37 @@ jobs:
         env:
           RUSTFLAGS: ""
 
+  # The `unsafe` storage (crates/pragma_ecs/src/raw.rs, DECISIONS #46) under Miri. The tests without
+  # a thread pool run under both aliasing models and must not leak. The pool's crossbeam-epoch
+  # keeps its global state (a leak to Miri) and does not follow Stacked Borrows, so the tests that
+  # use the pool run under Tree Borrows only and without the leak check.
+  miri:
+    name: Miri (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: storage, Tree Borrows
+            tests: --test storage
+            flags: -Zmiri-tree-borrows
+          - name: storage, Stacked Borrows
+            tests: --test storage
+            flags: ""
+          - name: threads and allocation failure, Tree Borrows
+            tests: --lib --test storage_parallel --test oom
+            flags: -Zmiri-tree-borrows -Zmiri-ignore-leaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly miri test -p pragma_ecs ${{ matrix.tests }}
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation ${{ matrix.flags }}
+
   baseline:
     name: baseline benches build (hecs, bevy_ecs)
     needs: changes
@@ -98,7 +129,7 @@ jobs:
         with:
           workspaces: baseline
       # A separate workspace (DECISIONS #31): only kept compiling here; the nightly workflow runs it.
-      - run: cargo bench --manifest-path baseline/Cargo.toml --bench baseline --no-run
+      - run: cargo bench --manifest-path baseline/Cargo.toml --benches --no-run
 
   msrv:
     name: MSRV (1.88)
