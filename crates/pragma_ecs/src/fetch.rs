@@ -21,7 +21,7 @@ use pragma_core::graph::{self, TaskContext};
 use crate::access::{Access, AccessKind};
 use crate::change::{Mut, MutIter, MutSlice};
 use crate::component::ColumnData;
-use crate::store::{Columns, index};
+use crate::store::{ABSENT, Columns, index};
 use crate::{Component, EcsError, Entity, World};
 
 mod sealed {
@@ -63,9 +63,6 @@ fn take_unique<'w, T: Component>(store: &mut Option<StoreRef<'w>>) -> Option<&'w
         }
     }
 }
-
-/// The column number a query caches for a table without the column; no store has so many.
-const ABSENT: u32 = u32::MAX;
 
 /// The column number of a component type in one table, if the table has the type.
 type SlotOf<'a> = dyn Fn(TypeId) -> Option<u32> + 'a;
@@ -1107,7 +1104,7 @@ mod tests {
         let mut stores = Stores::default();
         let id = stores.ensure(TypeId::of::<T>(), new_store::<T>).unwrap();
         for (slot, values) in (0..).zip(tables) {
-            stores.get_mut(id).unwrap().push_table();
+            stores.get_mut(id).unwrap().push_table(slot);
             let column = stores
                 .column_mut::<T>(ColumnAt { store: id, slot })
                 .unwrap();

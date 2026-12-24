@@ -22,6 +22,9 @@ pub(crate) struct ColumnAt {
     pub(crate) slot: u32,
 }
 
+/// The column number of a table without the column; no store has so many.
+pub(crate) const ABSENT: u32 = u32::MAX;
+
 /// A table, store or slot number as an index. They are counted in `u32` to keep locations and
 /// query caches small.
 pub(crate) const fn index(id: u32) -> usize {
@@ -36,11 +39,16 @@ pub(crate) const fn index(id: u32) -> usize {
 #[doc(hidden)]
 pub struct Columns<T> {
     tables: Vec<ColumnData<T>>,
+    /// The column of every table, by table id: [`ABSENT`], or past the end, without one.
+    slots: Vec<u32>,
 }
 
 impl<T> Default for Columns<T> {
     fn default() -> Self {
-        Self { tables: Vec::new() }
+        Self {
+            tables: Vec::new(),
+            slots: Vec::new(),
+        }
     }
 }
 
@@ -57,6 +65,20 @@ impl<T> Columns<T> {
         &self.tables
     }
 
+    /// The column of the table `table`, if it has one.
+    #[inline]
+    pub(crate) fn of_table(&self, table: u32) -> Option<&ColumnData<T>> {
+        let slot = *self.slots.get(index(table))?;
+        self.tables.get(index(slot))
+    }
+
+    /// The column of the table `table`, mutably, if it has one.
+    #[inline]
+    pub(crate) fn of_table_mut(&mut self, table: u32) -> Option<&mut ColumnData<T>> {
+        let slot = *self.slots.get(index(table))?;
+        self.tables.get_mut(index(slot))
+    }
+
     pub(crate) fn tables_mut(&mut self) -> &mut [ColumnData<T>] {
         &mut self.tables
     }
@@ -65,11 +87,12 @@ impl<T> Columns<T> {
 /// A [`Columns<T>`] behind a trait object, so that a world can hold stores of different types
 /// without `unsafe` (DECISIONS #9, #46).
 pub(crate) trait Store: Any + Send + Sync {
-    /// Reserves room for the column of one more table.
-    fn reserve_table(&mut self) -> Result<(), TryReserveError>;
+    /// Reserves room for the column of the new table `table`.
+    fn reserve_table(&mut self, table: u32) -> Result<(), TryReserveError>;
 
-    /// Adds an empty column for a new table; the room is reserved.
-    fn push_table(&mut self);
+    /// Adds an empty column for the new table `table`, whose id is the highest so far; the room
+    /// is reserved.
+    fn push_table(&mut self, table: u32);
 
     /// Number of columns.
     fn len(&self) -> usize;
@@ -90,11 +113,17 @@ pub(crate) trait Store: Any + Send + Sync {
 }
 
 impl<T: Component> Store for Columns<T> {
-    fn reserve_table(&mut self) -> Result<(), TryReserveError> {
+    fn reserve_table(&mut self, table: u32) -> Result<(), TryReserveError> {
+        let slots = index(table).saturating_add(1);
+        self.slots
+            .try_reserve(slots.saturating_sub(self.slots.len()))?;
         self.tables.try_reserve(1)
     }
 
-    fn push_table(&mut self) {
+    fn push_table(&mut self, table: u32) {
+        self.slots.resize(index(table), ABSENT);
+        self.slots
+            .push(u32::try_from(self.tables.len()).unwrap_or(ABSENT));
         self.tables.push(ColumnData::default());
     }
 
@@ -168,6 +197,27 @@ impl Stores {
             .map_or(&[], Columns::tables)
     }
 
+    /// The component of `T` at `row` of the table `table`.
+    #[inline]
+    pub(crate) fn component<T: Component>(&self, table: u32, row: usize) -> Option<&T> {
+        self.typed::<T>(self.id(TypeId::of::<T>())?)?
+            .of_table(table)?
+            .values()
+            .get(row)
+    }
+
+    /// The component of `T` at `row` of the table `table` and its changed tick, mutably.
+    #[inline]
+    pub(crate) fn component_mut<T: Component>(
+        &mut self,
+        table: u32,
+        row: usize,
+    ) -> Option<(&mut T, &mut u64)> {
+        self.typed_mut::<T>(self.id(TypeId::of::<T>())?)?
+            .of_table_mut(table)?
+            .get_mut(row)
+    }
+
     /// The store `id`, if it is the one of `T`.
     pub(crate) fn typed<T: Component>(&self, id: u32) -> Option<&Columns<T>> {
         let store: &dyn Any = self.list.get(index(id))?.as_ref();
@@ -178,11 +228,6 @@ impl Stores {
     pub(crate) fn typed_mut<T: Component>(&mut self, id: u32) -> Option<&mut Columns<T>> {
         let store: &mut dyn Any = self.list.get_mut(index(id))?.as_mut();
         store.downcast_mut()
-    }
-
-    /// The column at `at`, if it holds `T`.
-    pub(crate) fn column<T: Component>(&self, at: ColumnAt) -> Option<&ColumnData<T>> {
-        self.typed::<T>(at.store)?.tables.get(index(at.slot))
     }
 
     /// The column at `at`, mutably, if it holds `T`.
@@ -197,13 +242,14 @@ impl Stores {
     pub(crate) fn reserve_table(
         &mut self,
         ty: TypeId,
+        table: u32,
         entities: usize,
     ) -> Result<ColumnAt, EcsError> {
         let id = self.id(ty).ok_or(EcsError::CapacityExhausted)?;
         let store = self.get_mut(id).ok_or(EcsError::CapacityExhausted)?;
         let slot = u32::try_from(store.len()).map_err(|_| EcsError::CapacityExhausted)?;
         store
-            .reserve_table()
+            .reserve_table(table)
             .map_err(|_| EcsError::OutOfMemory { entities })?;
         Ok(ColumnAt { store: id, slot })
     }
@@ -256,9 +302,9 @@ mod tests {
         );
         assert!(stores.typed::<u64>(id).is_none());
         let store = stores.get_mut(id).unwrap();
-        for _ in 0..2 {
-            store.reserve_table().unwrap();
-            store.push_table();
+        for table in [1, 3] {
+            store.reserve_table(table).unwrap();
+            store.push_table(table);
         }
         assert!(store.reserve_row(0).unwrap() >= 1);
         let at = |slot| ColumnAt { store: id, slot };
@@ -279,5 +325,11 @@ mod tests {
         assert_eq!(stores.columns::<u32>()[1].values(), [1]);
         assert_eq!(stores.columns::<u32>()[1].added(), [1]);
         assert!(stores.columns::<u8>().is_empty());
+        let columns = stores.typed_mut::<u32>(id).unwrap();
+        let of = |table| columns.of_table(table).map(ColumnData::values);
+        assert_eq!([of(0), of(1), of(2)], [None, Some(&[3][..]), None]);
+        assert_eq!([of(3), of(4)], [Some(&[1][..]), None]);
+        assert!(columns.of_table_mut(3).is_some());
+        assert!(columns.of_table_mut(2).is_none());
     }
 }

@@ -533,9 +533,7 @@ impl World {
     #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let location = self.entities.location(entity)?;
-        let table = self.archetypes.get(index(location.archetype))?;
-        let column = self.stores.column::<T>(table.column(TypeId::of::<T>())?)?;
-        column.values().get(location.row())
+        self.stores.component(location.archetype, location.row())
     }
 
     /// A mutable reference to the component of type `T` of `entity`; `None` if the entity is
@@ -560,11 +558,9 @@ impl World {
     pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
         let location = self.entities.location(entity)?;
         let tick = self.next_tick();
-        let table = self.archetypes.get(index(location.archetype))?;
-        let column = self
+        let (value, changed) = self
             .stores
-            .column_mut::<T>(table.column(TypeId::of::<T>())?)?;
-        let (value, changed) = column.get_mut(location.row())?;
+            .component_mut(location.archetype, location.row())?;
         *changed = tick;
         Some(value)
     }
@@ -888,13 +884,13 @@ impl World {
         let mut columns = Vec::new();
         columns.try_reserve_exact(types.len()).map_err(oom)?;
         for ty in &types {
-            let at = self.stores.reserve_table(*ty, entities)?;
+            let at = self.stores.reserve_table(*ty, id, entities)?;
             columns.push(at);
         }
         // Nothing can fail from here on.
         for at in &columns {
             if let Some(store) = self.stores.get_mut(at.store) {
-                store.push_table();
+                store.push_table(id);
             }
         }
         self.by_types.insert(key, id);
