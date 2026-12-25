@@ -4,12 +4,16 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-25
+
+A patch release: faster storage, no change to the public API (DECISIONS #46).
+
 ### Changed
 
 - Worlds with many tables and structural changes are much faster (DECISIONS #46), with no change
   to the public API, change detection, errors or determinism. Columns are stored by component type
   instead of by table, so queries, lookups and frames find a type once instead of once per table;
-  a column keeps one length for its values and ticks. Medians on a cloud machine, 1.1.0 → now:
+  a column keeps one length for its values and ticks. Medians on a cloud machine, 1.1.0 → 1.1.1:
   a query over 256 tables of 4 rows 17.0 → 1.7 µs, a frame of eight systems over them 154 → 26 µs,
   adding and removing a component on 10 000 entities 1.61 → 1.11 ms, spawning 10 000 bundles of
   two 0.56 → 0.36 ms, 10 000 random `get` 204 → 100 µs; iteration over one large table unchanged.
