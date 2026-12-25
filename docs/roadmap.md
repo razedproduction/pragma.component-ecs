@@ -163,8 +163,7 @@ release.
 ## Unsafe storage for fragmented worlds 🚧
 
 Scheduled on 2026-12-25 at the owner's request: narrowly scoped `unsafe` where a measurement shows
-the gain over the best safe variant. Waiting for the coordinator's review and measurements on the
-reference PC. DECISIONS #46.
+the gain over the best safe variant. Reviewed and measured on the reference PC. DECISIONS #46.
 
 - [x] Benchmarks that isolate per-table overhead, row moves, lookups, spawning and the frame path,
       against `hecs` and `bevy_ecs` (`baseline/benches/storage.rs`)
@@ -175,7 +174,8 @@ reference PC. DECISIONS #46.
 - [x] Miri in CI, drop, panic, layout and allocation-failure tests, the existing oracles and fuzz
       targets
 - [x] No change to the public API, to change detection or to determinism
-- [ ] Measurements on the reference PC (Windows, 8 logical cores), review and merge
+- [x] Review and measurements on the reference PC (Windows, 8 logical cores)
+- [ ] Merge
 
 ### Review record
 
@@ -258,7 +258,44 @@ the base and 323 µs for both the safe and the `unsafe` variant; `rows_for` was 
   leaves the registers: for every query, a sum over 2000 rows took 7 times as long); a compiler
   fence against the vectorization (`[f32; 3]` up to 45 % slower in a separate test program); `fold`
   through `next` (up to 65 % slower there).
-- *Open:* the fixed revision has not been measured on Windows yet.
+- *On Windows* (base / `b2f9853` / `eb30438`, medians of 5 interleaved processes): `rows_for_each`
+  282.7 / 323.5 / **287.5 µs**, `rows_for` 279.7 / 279.4 / 284.1, `tables_read_1` 18.52 / 2.75 / 2.74,
+  `tables_read_2` 26.40 / 4.18 / 4.17, `tables_changed_all` 68.25 / 13.93 / 13.92, `moves_2` 2 802 / 1 634 /
+  1 568 µs.
+
+**Results on the reference PC** (Windows 10, Zen 3, 8 logical cores; medians of 5 interleaved
+processes; before the fix of `rows_for_each`):
+
+| workload (µs, median ± half spread in %) | base | safe | `unsafe` | hecs | bevy_ecs |
+|---|---|---|---|---|---|
+| `despawn_random` | 822.47 ± 1 | 908.82 ± 2 | 831.29 ± 2 | 733.74 ± 0 | 2 013.90 ± 6 |
+| `frame_lend` | 210.11 ± 1 | 4.99 ± 1 | 5.11 ± 2 | – | 0.43 ± 2 |
+| `frame_tables` | 257.33 ± 0 | 53.61 ± 1 | 48.07 ± 1 | – | 78.17 ± 1 |
+| `moves_2` | 2 826.09 ± 28 | 1 891.01 ± 4 | 1 672.31 ± 4 | 2 035.45 ± 1 | 2 685.96 ± 15 |
+| `moves_4` | 4 567.94 ± 4 | 3 281.14 ± 4 | 2 943.08 ± 9 | 3 493.90 ± 2 | 3 692.11 ± 27 |
+| `moves_8` | 10 956.92 ± 2 | 7 025.33 ± 1 | 6 460.87 ± 2 | 7 139.40 ± 2 | 7 196.77 ± 21 |
+| `moves_commands_2` | 3 253.54 ± 5 | 2 393.25 ± 3 | 2 163.26 ± 7 | 8 935.95 ± 3 | 2 994.59 ± 18 |
+| `moves_commands_8` | 12 098.55 ± 5 | 7 895.45 ± 1 | 7 266.90 ± 3 | 19 134.35 ± 1 | 7 605.75 ± 26 |
+| `random_get` | 271.96 ± 1 | 164.16 ± 0 | 129.90 ± 1 | 918.42 ± 1 | 159.95 ± 10 |
+| `random_get_mut` | 343.68 ± 2 | 215.02 ± 1 | 171.57 ± 2 | 267.70 ± 1 | 190.41 ± 19 |
+| `respawn` | 188.41 ± 2 | 145.97 ± 5 | 108.64 ± 4 | 123.53 ± 5 | 237.77 ± 6 |
+| `rows_for` | 287.40 ± 2 | 286.02 ± 3 | 282.48 ± 1 | 446.93 ± 31 | 273.70 ± 7 |
+| `rows_for_each` | 289.41 ± 2 | 323.00 ± 2 | 324.46 ± 2 | 266.11 ± 16 | 326.19 ± 3 |
+| `spawn_2` | 1 990.81 ± 4 | 1 459.93 ± 5 | 1 250.63 ± 14 | 882.30 ± 1 | 1 855.34 ± 7 |
+| `spawn_8` | 4 598.95 ± 3 | 3 336.04 ± 10 | 2 551.44 ± 13 | 2 300.38 ± 2 | 3 104.90 ± 13 |
+| `tables_changed_all` | 69.39 ± 31 | 14.01 ± 4 | 13.93 ± 3 | – | 11.59 ± 8 |
+| `tables_changed_none` | 44.34 ± 25 | 2.49 ± 1 | 2.63 ± 2 | – | 4.25 ± 3 |
+| `tables_read_1` | 18.57 ± 18 | 2.89 ± 1 | 2.74 ± 1 | 2.53 ± 1 | 4.12 ± 1 |
+| `tables_read_2` | 27.59 ± 12 | 4.21 ± 1 | 4.16 ± 1 | 3.26 ± 2 | 6.83 ± 1 |
+| `tables_read_4` | 38.46 ± 21 | 7.35 ± 0 | 6.94 ± 2 | 4.67 ± 2 | 7.86 ± 1 |
+| `tables_read_8` | 59.20 ± 16 | 13.45 ± 1 | 14.87 ± 2 | 8.05 ± 1 | 12.55 ± 1 |
+| `tables_write_1` | 19.85 ± 13 | 4.13 ± 0 | 3.87 ± 1 | 3.42 ± 2 | 6.78 ± 1 |
+| `tables_write_2` | 28.31 ± 16 | 5.99 ± 1 | 5.61 ± 1 | 4.44 ± 2 | 10.31 ± 4 |
+| `tables_write_4` | 46.41 ± 23 | 12.02 ± 1 | 12.18 ± 1 | 6.55 ± 2 | 18.19 ± 1 |
+| `tables_write_8` | 89.00 ± 25 | 30.99 ± 1 | 30.74 ± 2 | 13.06 ± 1 | 33.42 ± 1 |
+
+The coordinator read every `unsafe` site against its invariants and the fix, without a finding. On
+Windows all 181 tests pass at `eb30438`; Clippy and the audit passed at `5c5e546`.
 
 **API impact.** None: `cargo semver-checks` against `b72db77` is clean, no new dependency. Two
 effects outside the contract: a world drops its components type by type instead of table by
