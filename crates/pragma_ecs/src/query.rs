@@ -527,6 +527,29 @@ impl<'w, 's, Q: QueryData, F: QueryFilter> Tables<'w, 's, Q, F> {
     }
 }
 
+/// [`Tables::next_table`] for `fold`: out of line for several columns without a row filter.
+///
+/// Inlined, the state of the table switch competes for registers with the loop over the rows,
+/// which LLVM vectorizes there and which then reloaded its pointers from the stack in every
+/// iteration (DECISIONS #46). The loop itself stays inline, so that what the closure captures can
+/// stay in registers. One column or a row mask does not have the problem, only the cost of a call.
+#[inline(always)]
+fn switch_table<'w, 's, Q: QueryData, F: QueryFilter>(
+    tables: &mut Tables<'w, 's, Q, F>,
+) -> Option<(usize, Chunk<'w, 's, Q>)> {
+    #[inline(never)]
+    fn outlined<'w, 's, Q: QueryData, F: QueryFilter>(
+        tables: &mut Tables<'w, 's, Q, F>,
+    ) -> Option<(usize, Chunk<'w, 's, Q>)> {
+        tables.next_table()
+    }
+    if F::DENSE && Q::COLUMNS > 1 {
+        outlined(tables)
+    } else {
+        tables.next_table()
+    }
+}
+
 /// Folds the rows of one table that pass a row filter's `mask` (every row for a table filter).
 #[inline(always)]
 fn fold_rows<'w, Q: QueryData, F: QueryFilter, B>(
@@ -615,7 +638,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for Rows<'w, '_, Q, F> {
             }
             None => init,
         };
-        while let Some((_, (rows, mask))) = tables.next_table() {
+        while let Some((_, (rows, mask))) = switch_table(&mut tables) {
             acc = fold_rows::<Q, F, B>(Q::iter(rows), mask, acc, &mut g);
         }
         acc
