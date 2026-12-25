@@ -18,7 +18,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | — | 1.0.1 | Patch: `send_event` without memory, events oracle and fuzzing, MSRV tests | ✅ |
 | — | 1.0.2 | Patch: one query iteration path, staggered column growth | ✅ |
 | — | 1.1.0 | The runtime's requirement E1: event update control (manual update, `World::update_events`) | ✅ |
-| — | 1.1.1 | Patch: columns stored by component type, `unsafe` in one private module | 🚧 |
+| — | 1.1.1 | Patch: columns stored by component type, `unsafe` in one private module | ✅ |
 | — | 1.2.0 | The runtime's requirements E2–E4: per-system enable flag, every failure of a run, despawn detection | 📋 |
 
 ---
@@ -161,7 +161,7 @@ release.
 - [ ] **E4** (issue #17): entities despawned since a tick the caller keeps
 - [ ] Tests against the existing oracles; a decision record per API; release `v1.2.0` (the owner)
 
-## 1.1.1 — unsafe storage for fragmented worlds 🚧
+## 1.1.1 — unsafe storage for fragmented worlds ✅
 
 Scheduled on 2026-12-25 at the owner's request: narrowly scoped `unsafe` where a measurement shows
 the gain over the best safe variant. Reviewed and measured on the reference PC. DECISIONS #46.
@@ -177,7 +177,7 @@ the gain over the best safe variant. Reviewed and measured on the reference PC. 
 - [x] No change to the public API, to change detection or to determinism
 - [x] Review and measurements on the reference PC (Windows, 8 logical cores)
 - [x] Merge (PR #22)
-- [ ] Release: the tag `v1.1.1` and `cargo publish` (the owner)
+- [x] Publication on crates.io (`pragma_ecs` 1.1.1) and the tag `v1.1.1`, 2026-12-25
 
 ### Review record
 
