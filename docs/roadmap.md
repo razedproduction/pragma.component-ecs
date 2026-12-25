@@ -180,8 +180,8 @@ reference PC. DECISIONS #46.
 ### Review record
 
 **Range.** `b72db77..codex/ecs-unsafe-storage`. For comparisons: base `2c50e18` (the library of
-`b72db77` plus the benchmark), best safe variant `4164f4a`, with `unsafe` `45a713e`, final `b2f9853`
-(the `unsafe` column).
+`b72db77` plus the benchmark), best safe variant `4164f4a`, with `unsafe` `45a713e`, `b2f9853` (the
+`unsafe` column), and on top of it the fix of `rows_for_each`, `44251d9`, described below.
 
 **Results.** `cargo bench --manifest-path baseline/Cargo.toml --bench storage`, 5 interleaved
 processes per column, 4-core cloud Xeon. The machine is noisy: a difference inside the spreads says
@@ -227,7 +227,7 @@ entities 1.57 → 1.10 ms (0.97, 1.35); 100 000 `(&mut Position, &Velocity)` 155
   spawns, 29 % for spawn + despawn in a warm world, 12–16 % for lookups. Two earlier independent
   runs agree. Iteration, filters and frames: no difference beyond noise (`tables_read_1` has an
   outlier here; it was level in the other runs).
-- *Large tables* (`rows_*`, `iter`): level with the base, as required.
+- *Large tables* (`rows_*`, `iter`): level with the base here; Windows showed a regression, below.
 - *Still behind `bevy_ecs`:* `moves_8`, `moves_commands_8`, `tables_changed_all`, `rows_for` by 8 %,
   `spawn` in the older benchmark by 7 %, and `frame_lend`, a fixed 2.4 µs per frame of the frame
   graph. *Behind `hecs`:* writes over many small tables (the change ticks), eight elements read,
@@ -236,6 +236,29 @@ entities 1.57 → 1.10 ms (0.97, 1.35); 100 000 `(&mut Position, &Velocity)` 155
   the bench gate showed `change/read_changed_10_percent` 37 % slower. `b2f9853` fixes it without
   `unsafe` (1.03 of the base over 7 processes), so the filter rows of the `unsafe` column include
   that fix.
+
+**`rows_for_each` on Windows.** The reference PC (Zen 3) confirmed the gains, but measured 289 µs for
+the base and 323 µs for both the safe and the `unsafe` variant; `rows_for` was unchanged.
+
+- *Cause: the generated code, not its placement.* LLVM vectorizes this loop, two rows at a time. In
+  the assembly for `x86_64-pc-windows-msvc` the base keeps its pointers and counter in registers
+  (36 instructions per two rows). Since `bc9053b`, the first commit of the safe redesign, the inlined
+  table switch holds more state, and the loop reloads its pointers and spills its counter through
+  the stack: 41 instructions per two rows, 6 of them on the stack, the same in `02a77dd`, `4164f4a`
+  and `b2f9853`. `llvm-mca` models 3.76 → 4.12 cycles per row on Zen 3, +10 %; +12 % was measured.
+  A plain `for` loop is not vectorized over rows and does not have the problem.
+- *Fix, without `unsafe`:* `fold` calls the table switch out of line when a query has several columns
+  and no row filter. The loop is then the base's again: 36 instructions, none on the stack.
+- *Measured* (cloud Xeon, medians of 7 interleaved processes, base / safe / `b2f9853` / fixed):
+  `rows_for_each` 131.9 / 141.1 / 139.5 / **131.0 µs**, `rows_for` 141.7 / 143.8 / 143.6 / 142.8 µs.
+  Against `b2f9853`, the other 23 workloads of the table (5 processes) are within 0.94–1.03, and the
+  `change` and `query` benches with aligned loops within 0.96–1.02.
+- *Rejected:* the table switch out of line for every query (`tables_read_1` 14 %,
+  `tables_changed_all` 17 % slower); the loop over the rows out of line (what the closure captures
+  leaves the registers: for every query, a sum over 2000 rows took 7 times as long); a compiler
+  fence against the vectorization (`[f32; 3]` up to 45 % slower in a separate test program); `fold`
+  through `next` (up to 65 % slower there).
+- *Open:* the fixed revision has not been measured on Windows yet.
 
 **API impact.** None: `cargo semver-checks` against `b72db77` is clean, no new dependency. Two
 effects outside the contract: a world drops its components type by type instead of table by
@@ -257,8 +280,11 @@ million runs, no failure. The bench gate as in CI (3 rounds) passes; its closest
 tests take about 1, 1 and 2.5 minutes on the cloud machine plus the setup, so a PR should stay
 the same and a push grow to about 4 minutes; to be confirmed by the first run of the workflow.
 
-**Gaps.** Nothing was run on Windows, and the changed workflows have not run yet (CI starts with a
-pull request). Stacked Borrows does not cover the tests that use the thread
+After the `rows_for_each` fix, repeated on Linux: format, Clippy, tests, rustdoc, MSRV 1.88, audit,
+semver-checks, `ecs_sim --suite` with 200 ticks and the three Miri jobs; not repeated:
+ThreadSanitizer, the fuzz targets and the bench gate.
+
+**Gaps.** The author ran nothing on Windows; the measurements there are the coordinator's. Stacked Borrows does not cover the tests that use the thread
 pool, because its `crossbeam-epoch` violates that model. The proptest oracles do not run under
 Miri (too slow); `tests/storage.rs` has a small model test instead.
 
