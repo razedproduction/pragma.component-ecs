@@ -276,8 +276,8 @@ fn mourn(mut deaths: EventReader<Death>) { for death in deaths.read() { /* next 
   `insert` stamps added and changed for a new component, changed for a replacement.
 - **Filters.** `Added<T>` / `Changed<T>` keep rows whose tick is newer than the tick at which the
   system (or, outside systems, the `Query`) last ran; the first run sees everything. They are row
-  filters: before the data columns are borrowed, the query skips every table where no tick is
-  newer and, for the others, fills a reusable mask (one byte per
+  filters: before the data columns are borrowed, the query looks, in blocks of rows, for the
+  first newer tick of a table, skips the table if there is none, and from there on fills a reusable mask (one byte per
   row of the matching tables) from the tick columns with shared reads, and the iterators and the
   parallel chunks skip the rows the mask clears. That is how `Query<&mut T, Changed<T>>` reads
   and then writes the same tick column without `unsafe`; in a view the filter reads the ticks

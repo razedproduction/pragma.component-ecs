@@ -160,32 +160,117 @@ release.
 - [ ] **E4** (issue #17): entities despawned since a tick the caller keeps
 - [ ] Tests against the existing oracles; a decision record per API; release `v1.2.0` (the owner)
 
-## Candidate — unsafe storage for fragmented worlds 📋
+## Unsafe storage for fragmented worlds 🚧
 
-Not scheduled. The owner now allows narrowly scoped `unsafe` in components for measured
-optimizations (coordinator workspace `AGENTS.md`, "Component unsafe budgets"). DECISIONS #34
-measured iteration over one large table, where `unsafe` storage would buy nothing. It did not
-isolate the two cases where the M5 baseline still trails `hecs`:
+Scheduled on 2026-12-25 at the owner's request: narrowly scoped `unsafe` where a measurement shows
+the gain over the best safe variant. Waiting for the coordinator's review and measurements on the
+reference PC. DECISIONS #46.
 
-- 20 rows in each of 26 tables: 1.62 µs against 0.35 µs (`bevy_ecs` 1.04 µs). The cost is fixed
-  per table: one `downcast` per boxed column and the `Option` handling, not the rows.
-- Adding and removing a component on 10 000 entities: 3.06 ms against 1.85 ms (`bevy_ecs`
-  2.59 ms). Moving a row makes one virtual call per component.
+- [x] Benchmarks that isolate per-table overhead, row moves, lookups, spawning and the frame path,
+      against `hecs` and `bevy_ecs` (`baseline/benches/storage.rs`)
+- [x] The best practical safe variant first, in its own commits: columns stored by component type
+- [x] `unsafe` only where it beats that variant: one length per column and the cast of a store, in
+      the private module `src/raw.rs` (22 occurrences); four other variants measured and rejected
+- [x] A decision that names what it supersedes, exact budget, audit per file
+- [x] Miri in CI, drop, panic, layout and allocation-failure tests, the existing oracles and fuzz
+      targets
+- [x] No change to the public API, to change detection or to determinism
+- [ ] Measurements on the reference PC (Windows, 8 logical cores), review and merge
 
-Iteration over large tables is already memory-bound and faster than `bevy_ecs`; spawning is
-fixed by bundles (DECISIONS #35), not by storage.
+### Review record
 
-- [ ] Benchmarks that isolate per-table overhead (many small tables, 1–8 query elements) and row
-      moves (add/remove with 2–8 components), with the best practical safe variant of each
-      (for example, caching downcast slices per table) as the reference
-- [ ] Only if the gap to the safe variant exceeds noise: type-erased byte columns (bytes,
-      `Layout`, drop function) and cached column pointers per table, in a dedicated crate under
-      `unsafe_allowed`, behind the existing safe API
-- [ ] A decision that supersedes #9, #13 and #34 for that crate only, with the measured results,
-      exact sites, safety invariants and per-file counts in `[unsafe_budget]`
-- [ ] Miri on storage tests (Tree Borrows); equivalence tests against the current storage with
-      the existing oracles, proptests and fuzz targets; drop and panic-during-move cases
-- [ ] No change to the public API or to determinism; the bench gate shows the gain
+**Range.** `b72db77..codex/ecs-unsafe-storage`. For comparisons: base `2c50e18` (the library of
+`b72db77` plus the benchmark), best safe variant `4164f4a`, with `unsafe` `45a713e`, final `b2f9853`
+(the `unsafe` column).
+
+**Results.** `cargo bench --manifest-path baseline/Cargo.toml --bench storage`, 5 interleaved
+processes per column, 4-core cloud Xeon. The machine is noisy: a difference inside the spreads says
+nothing.
+
+| workload (µs, median ± half spread in %) | base | safe | `unsafe` | hecs | bevy_ecs |
+|---|---|---|---|---|---|
+| `despawn_random` | 597.40 ± 7 | 571.86 ± 61 | 520.03 ± 5 | 390.29 ± 3 | 1 296.82 ± 15 |
+| `frame_lend` | 119.70 ± 18 | 2.44 ± 3 | 2.43 ± 4 | – | 0.18 ± 3 |
+| `frame_tables` | 154.47 ± 5 | 26.87 ± 4 | 26.06 ± 5 | – | 37.37 ± 3 |
+| `moves_2` | 1 614.70 ± 5 | 1 359.83 ± 34 | 1 106.65 ± 8 | 943.35 ± 4 | 1 408.57 ± 9 |
+| `moves_4` | 2 670.75 ± 6 | 2 071.76 ± 6 | 1 682.95 ± 5 | 1 737.55 ± 4 | 1 847.59 ± 9 |
+| `moves_8` | 6 223.74 ± 20 | 4 143.12 ± 11 | 3 446.07 ± 14 | 3 473.36 ± 4 | 2 815.17 ± 118 |
+| `moves_commands_2` | 1 906.87 ± 5 | 1 538.87 ± 4 | 1 431.32 ± 9 | 2 959.75 ± 4 | 1 698.61 ± 12 |
+| `moves_commands_8` | 7 271.08 ± 22 | 4 773.59 ± 22 | 4 003.13 ± 13 | 7 290.32 ± 5 | 3 270.74 ± 18 |
+| `random_get` | 204.14 ± 31 | 118.54 ± 20 | 99.63 ± 10 | 216.11 ± 8 | 115.02 ± 11 |
+| `random_get_mut` | 233.29 ± 10 | 151.39 ± 10 | 133.34 ± 35 | 146.12 ± 7 | 134.51 ± 7 |
+| `respawn` | 115.26 ± 36 | 92.44 ± 6 | 65.60 ± 4 | 59.65 ± 6 | 114.66 ± 7 |
+| `rows_for` | 149.67 ± 5 | 151.84 ± 6 | 150.07 ± 5 | 153.55 ± 43 | 138.70 ± 8 |
+| `rows_for_each` | 146.11 ± 6 | 148.18 ± 7 | 149.90 ± 6 | 170.68 ± 8 | 161.43 ± 5 |
+| `spawn_2` | 558.06 ± 54 | 461.26 ± 5 | 355.39 ± 5 | 307.35 ± 8 | 530.54 ± 10 |
+| `spawn_8` | 2 093.06 ± 55 | 1 283.44 ± 4 | 928.40 ± 6 | 1 077.76 ± 4 | 948.77 ± 12 |
+| `tables_changed_all` | 39.57 ± 4 | 6.62 ± 4 | 7.22 ± 7 | – | 4.84 ± 6 |
+| `tables_changed_none` | 24.13 ± 4 | 1.00 ± 2 | 1.15 ± 5 | – | 2.00 ± 6 |
+| `tables_read_1` | 13.68 ± 3 | 1.25 ± 19 | 1.70 ± 36 | 1.07 ± 29 | 1.23 ± 4 |
+| `tables_read_2` | 17.04 ± 4 | 1.73 ± 43 | 1.68 ± 6 | 1.68 ± 7 | 2.48 ± 15 |
+| `tables_read_4` | 23.24 ± 3 | 3.16 ± 4 | 3.16 ± 29 | 3.11 ± 4 | 4.18 ± 9 |
+| `tables_read_8` | 32.86 ± 41 | 8.05 ± 2 | 7.95 ± 4 | 5.85 ± 3 | 8.44 ± 7 |
+| `tables_write_1` | 14.12 ± 4 | 2.12 ± 27 | 1.98 ± 5 | 1.38 ± 8 | 2.59 ± 28 |
+| `tables_write_2` | 16.75 ± 5 | 3.53 ± 3 | 3.50 ± 6 | 2.23 ± 8 | 4.45 ± 9 |
+| `tables_write_4` | 24.97 ± 30 | 7.30 ± 27 | 6.79 ± 5 | 3.63 ± 4 | 8.86 ± 5 |
+| `tables_write_8` | 56.47 ± 41 | 15.89 ± 6 | 15.46 ± 8 | 6.75 ± 4 | 16.08 ± 11 |
+
+The workloads of the known gaps (`--bench baseline`, 4 interleaved processes, base → `45a713e`,
+hecs, bevy_ecs): 20 rows in each of 26 tables 0.72 → 0.39 µs (0.26, 0.53); add and remove on 10 000
+entities 1.57 → 1.10 ms (0.97, 1.35); 100 000 `(&mut Position, &Velocity)` 155 → 162 µs, ± 4 % (120,
+151), level when repeated over 7 processes against a plain `Vec`; spawning 10 000 bundles 651 →
+511 µs (279, 480); despawning them 193 → 188 µs (157, 450).
+
+- *Safe part:* table switches 3–11 times faster, a frame over 256 tables 6 times, lending 49 times,
+  a filter that finds nothing 24 times; moves, lookups and spawns 1.2–1.7 times.
+- *`unsafe` part, on top:* 17–19 % less time for row moves (7–16 % through commands), 23–28 % for
+  spawns, 29 % for spawn + despawn in a warm world, 12–16 % for lookups. Two earlier independent
+  runs agree. Iteration, filters and frames: no difference beyond noise (`tables_read_1` has an
+  outlier here; it was level in the other runs).
+- *Large tables* (`rows_*`, `iter`): level with the base, as required.
+- *Still behind `bevy_ecs`:* `moves_8`, `moves_commands_8`, `tables_changed_all`, `rows_for` by 8 %,
+  `spawn` in the older benchmark by 7 %, and `frame_lend`, a fixed 2.4 µs per frame of the frame
+  graph. *Behind `hecs`:* writes over many small tables (the change ticks), eight elements read,
+  `moves_2`, `spawn_2` and despawning.
+- *A regression found on the way:* the safe variant `4164f4a` read the ticks of a large table twice;
+  the bench gate showed `change/read_changed_10_percent` 37 % slower. `b2f9853` fixes it without
+  `unsafe` (1.03 of the base over 7 processes), so the filter rows of the `unsafe` column include
+  that fix.
+
+**API impact.** None: `cargo semver-checks` against `b72db77` is clean, no new dependency. Two
+effects outside the contract: a world drops its components type by type instead of table by
+table, and a component type costs 4 bytes per table up to the last one that has it.
+
+**Unsafe sites.** `crates/pragma_ecs/src/raw.rs` only, 22 occurrences: `Buffer` from and to a
+`Vec`, `ColumnData` (`Send`, `Sync`, `Drop`, four slice accessors, `grow`, `push`, `move_row`,
+`swap_remove`), `AnyStore::typed` and `typed_mut`.
+
+**Checks**, all on Linux: format, Clippy, tests, doctests, rustdoc, MSRV 1.88, audit against the
+base, `cargo deny`, semver-checks; `ecs_sim --suite` with 200 and 3000 ticks against the committed
+hashes; Miri as in CI; ThreadSanitizer on `storage_parallel`, `parallel` and `schedule`; the four
+fuzz targets for 10 minutes each on `45a713e` and 3 minutes each on `b2f9853` (CI: 60 s), 2.8
+million runs, no failure. The bench gate as in CI (3 rounds) passes; its closest row is
+`change/read_changed_10_percent` at 1.14, inside a wide spread, against 1.03 over 7 processes.
+
+**CI time.** A code PR took 18 minutes before, set by the bench gate on Windows (17.8), a push to
+`main` 2.5 minutes, set by the fuzz jobs. The three Miri jobs run in parallel with both. Their
+tests take about 1, 1 and 2.5 minutes on the cloud machine plus the setup, so a PR should stay
+the same and a push grow to about 4 minutes; to be confirmed by the first run of the workflow.
+
+**Gaps.** Nothing was run on Windows, and the changed workflows have not run yet (CI starts with a
+pull request). Stacked Borrows does not cover the tests that use the thread
+pool, because its `crossbeam-epoch` violates that model. The proptest oracles do not run under
+Miri (too slow); `tests/storage.rs` has a small model test instead.
+
+**Open questions, with proposals.**
+
+1. *Release:* no API change and a large speedup. Proposal: a patch release 1.1.1 before the E2–E4
+   minor release, so that a regression can be told apart from the new features.
+2. *Bench gate:* it does not measure row moves or many small tables, so losing these gains would
+   show only in the nightly baseline run. Proposal: add two measurements (`moves_2` and
+   `tables_read_2`) in a separate change; about one more minute per platform.
+3. *Moving rows with many components:* one virtual call per component remains, and `bevy_ecs` is
+   faster from eight components on. Proposal: leave it until a real workload shows it.
 
 ---
 

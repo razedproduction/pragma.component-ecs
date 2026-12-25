@@ -4,6 +4,21 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed
+
+- Worlds with many tables and structural changes are much faster (DECISIONS #46), with no change
+  to the public API, change detection, errors or determinism. Columns are stored by component type
+  instead of by table, so queries, lookups and frames find a type once instead of once per table;
+  a column keeps one length for its values and ticks. Medians on a cloud machine, 1.1.0 → now:
+  a query over 256 tables of 4 rows 17.0 → 1.7 µs, a frame of eight systems over them 154 → 26 µs,
+  adding and removing a component on 10 000 entities 1.61 → 1.11 ms, spawning 10 000 bundles of
+  two 0.56 → 0.36 ms, 10 000 random `get` 204 → 100 µs; iteration over one large table unchanged.
+- The library contains `unsafe` code for the first time: 22 occurrences in one private module
+  (`src/raw.rs`) behind a safe interface. Every other file forbids it, the audit checks the exact
+  count, and CI runs the storage tests under Miri.
+- Dropping a `World` drops its components type by type instead of table by table. The order was
+  never specified.
+
 ## [1.1.0] - 2026-12-10
 
 A minor release: the runtime's requirement E1 (DECISIONS #45). Additive; the default behaviour
