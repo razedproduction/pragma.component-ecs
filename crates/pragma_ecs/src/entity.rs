@@ -1,8 +1,10 @@
 //! Entity ids and their allocator (DECISIONS #10).
+#![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, mem};
 
 use crate::EcsError;
+use crate::store::index;
 
 /// A generational entity id: (index, generation).
 ///
@@ -86,18 +88,42 @@ impl fmt::Display for Entity {
     }
 }
 
-/// Where a live entity's components are: an archetype and a row in its table.
+/// Where a live entity's components are: an archetype and a row in its table. Both fit `u32`:
+/// tables are counted in `u32`, and a row holds a live entity, whose index is a `u32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Location {
-    pub(crate) archetype: usize,
-    pub(crate) row: usize,
+    pub(crate) archetype: u32,
+    row: u32,
 }
 
+impl Location {
+    /// The location of `row` in the table `archetype`.
+    ///
+    /// [`EcsError::CapacityExhausted`] if the row does not fit, which needs 2^32 live entities.
+    pub(crate) fn new(archetype: u32, row: usize) -> Result<Self, EcsError> {
+        let row = u32::try_from(row).map_err(|_| EcsError::CapacityExhausted)?;
+        Ok(Self { archetype, row })
+    }
+
+    pub(crate) const fn row(self) -> usize {
+        index(self.row)
+    }
+}
+
+/// The table number of a slot without a live entity; no table has it.
+pub(crate) const FREE: u32 = u32::MAX;
+
+const NOWHERE: Location = Location {
+    archetype: FREE,
+    row: 0,
+};
+
+/// The state of an entity slot: 12 bytes, so that a random lookup touches one cache line.
 #[derive(Debug)]
 struct Meta {
     generation: u32,
-    /// `None` for a free (or retired) slot.
-    location: Option<Location>,
+    /// In the table [`FREE`] for a free (or retired) slot.
+    location: Location,
 }
 
 /// The slot table of entity ids, modeled on `pragma_core`'s `HandlePool`: freed slots are reused
@@ -134,13 +160,13 @@ impl Entities {
                 self.free.try_reserve(free_room).map_err(oom)?;
                 self.meta.push(Meta {
                     generation: 0,
-                    location: None,
+                    location: NOWHERE,
                 });
                 index
             }
         };
         let meta = self.meta_mut(index).ok_or(EcsError::CapacityExhausted)?;
-        meta.location = Some(location);
+        meta.location = location;
         let generation = meta.generation;
         self.len = self.len.saturating_add(1);
         Ok(Entity { index, generation })
@@ -149,20 +175,19 @@ impl Entities {
     /// The location of a live entity, `None` if it is stale.
     pub(crate) fn location(&self, entity: Entity) -> Option<Location> {
         self.meta
-            .get(usize::try_from(entity.index).ok()?)
-            .filter(|m| m.generation == entity.generation)
-            .and_then(|m| m.location)
+            .get(index(entity.index))
+            .filter(|m| m.generation == entity.generation && m.location.archetype != FREE)
+            .map(|m| m.location)
     }
 
     /// Moves a live entity to a new location; `false` if it is stale.
     pub(crate) fn relocate(&mut self, entity: Entity, location: Location) -> bool {
         match self
             .meta_mut(entity.index)
-            .filter(|m| m.generation == entity.generation)
-            .and_then(|m| m.location.as_mut())
+            .filter(|m| m.generation == entity.generation && m.location.archetype != FREE)
         {
-            Some(slot) => {
-                *slot = location;
+            Some(meta) => {
+                meta.location = location;
                 true
             }
             None => false,
@@ -173,8 +198,8 @@ impl Entities {
     pub(crate) fn free(&mut self, entity: Entity) -> Option<Location> {
         let meta = self
             .meta_mut(entity.index)
-            .filter(|m| m.generation == entity.generation)?;
-        let location = meta.location.take()?;
+            .filter(|m| m.generation == entity.generation && m.location.archetype != FREE)?;
+        let location = mem::replace(&mut meta.location, NOWHERE);
         match meta.generation.checked_add(1) {
             Some(next) => {
                 meta.generation = next;
@@ -188,7 +213,7 @@ impl Entities {
     }
 
     fn meta_mut(&mut self, index: u32) -> Option<&mut Meta> {
-        self.meta.get_mut(usize::try_from(index).ok()?)
+        self.meta.get_mut(crate::store::index(index))
     }
 }
 

@@ -27,28 +27,33 @@ and the free list grow together, so freeing never allocates; a slot whose `u32` 
 exhausted is retired rather than wrapped. Each slot stores the entity's *location*: an archetype
 id and a row. `Entity::to_bits` / `from_bits` pack the id into a `u64`.
 
-## 3. Component storage — archetype tables (M1, DECISIONS #8, #9)
+## 3. Component storage — archetype tables (M1, DECISIONS #8, #46)
 
 ```
 World
 ├── entities: slot table          Entity(index, gen) → Location { archetype, row }
 ├── archetypes: Vec<Archetype>    id = creation order; 0 is the empty set
 │     types:    [TypeId]          sorted, unique — the table's component set
-│     columns:  [Box<dyn Column>] parallel to `types`; each is a Vec<T>
-│                                  plus a Vec<ComponentTicks> (added, changed: u64, M4)
+│     columns:  [ColumnAt]        parallel to `types`: { store, slot }, where the column is
 │     entities: [Entity]          row → entity, parallel to every column
 │     add/remove edges            TypeId → neighbouring archetype (cache)
 │     bundle edges                bundle TypeId → archetype with the bundle's types (M6)
-└── by_types: HashMap<[TypeId], archetype id>
+├── by_types: HashMap<[TypeId], archetype id>
+└── stores: one per component type
+      Columns<T>                  tables: [ColumnData<T>], one per table with T, by slot
+                                  slots:  [u32], table id → slot
+      ColumnData<T>               values: [T], added: [u64], changed: [u64], one length (raw.rs)
     (every map keyed by TypeIds uses a multiplicative hasher, not SipHash: DECISIONS #35)
 ```
 
-- **Tables.** Entities with the same component set share an archetype. A component lives at
-  `columns[i][row]` where `types[i]` is its type; `get::<T>` is a binary search over `types`, one
-  `downcast` of the column to `Vec<T>` and a bounds-checked index.
+- **Tables and stores.** Entities with the same component set share an archetype (a table). The
+  columns themselves are kept by component type (DECISIONS #46): everything that works on one
+  type, a query, a lookup, lending, casts one store to its type once and then reaches every
+  table's column by index. `get::<T>` is the store of `T`, the slot of the entity's table and a
+  bounds-checked index; it does not touch the table.
 - **Structural changes.** `insert` of a new type or `remove` moves the entity's row to the
-  neighbouring archetype: every shared column moves its value with `swap_remove` + `push`, the
-  last row of the source table takes the vacated row, and the locations of both entities are
+  neighbouring archetype: every shared column moves its value and ticks to the end of the target
+  column of the same store (one virtual call per component), the last row of the source table takes the vacated row, and the locations of both entities are
   updated. The neighbour is found through the per-table edge cache, then `by_types`, and is
   created if missing. Replacing an existing component is an in-place `mem::replace`.
 - **Failure atomicity.** Every allocation happens before the first mutation: the target table
@@ -62,10 +67,12 @@ World
   after another start a few bytes apart modulo 4096, and a column read by a query could sit just
   below one it writes (4K aliasing, §6). The check is inlined and the growth is out of line, as
   in `Vec`.
-- **No `unsafe`.** A column is `Vec<T>` behind the crate-private `Column` trait object (DECISIONS
-  #9); the trait has the operations a table needs without knowing `T` (an empty clone, reserve,
-  `swap_remove` with drop, `swap_remove` into another column of the same type). Iteration (M2)
-  downcasts each column once per table and then works on plain slices.
+- **`unsafe` in one file (DECISIONS #46).** `raw.rs` holds `ColumnData<T>`, three arrays with one
+  length and one room (the memory is allocated, grown and freed by `Vec`), and `AnyStore`, a boxed
+  store next to its `TypeId`, so that a checked cast is a comparison. Their fields are private to
+  the file and their interface is safe; every other file forbids `unsafe`. The crate-private
+  `Store` trait has the operations a table needs without knowing `T`: reserve, move a row, drop a
+  row.
 - **Bundles (M6, DECISIONS #35).** A `Bundle` is a tuple of 0–12 components. `spawn_bundle`
   looks up the target table through the empty table's bundle edge (on a miss: the bundle's
   types are sorted, checked for duplicates — `EcsError::DuplicateComponent` — and merged with
@@ -103,16 +110,16 @@ movement.par_for_each_mut(&mut world, &pool, Grain::Auto, |(mut position, veloci
   `EcsError::ConflictingAccess`; repeated reads are allowed; filters and `Entity` declare
   nothing. `Access::conflict` tells whether two accesses may run at the same time (for systems).
 - **Archetype cache.** A table matches if it has every column `Q` requires and passes `F`. The
-  query keeps the ids of matching tables plus the number of tables already checked; tables are
+  query keeps, for every matching table, its id and the slots of the columns it needs, plus the number of tables already checked; tables are
   never removed, so each call checks only the new ones. The cache is tied to a process-unique
   world id and is rebuilt for another world. Its growth goes through `try_reserve`; with a warm
   cache iteration does not allocate (`tests/oom.rs`).
-- **Borrowing columns without `unsafe`.** For each matching table, one pass of
-  `columns.iter_mut()` offers every column to every element of `Q`: a write takes the `&mut`, a
-  read turns the column into a shared reference that other reads copy. Each element downcasts its
-  column once into `&[T]` / `&mut [T]`, and the table's rows are those slices iterated in
-  lockstep. The `&mut World` borrow is split into one `&mut Archetype` per matching table by
-  `split_at_mut`. The borrow checker proves the absence of aliasing; nothing is checked per row.
+- **Borrowing columns without `unsafe`.** Once per call, one pass over the stores the query needs
+  gives each to its elements: a write takes the `&mut`, a read turns the store into a shared
+  reference that other reads copy; each element casts it to `Columns<T>`. Per table an element
+  only takes the next column by its cached slot: a write splits it off the `&mut` list of columns,
+  which is in table order. The table's rows are plain slices iterated in lockstep. The borrow
+  checker proves the absence of aliasing; nothing is checked per row.
 - **Order.** Tables in creation order, rows in table order: deterministic for the same sequence
   of world operations.
 - **Parallel iteration.** The chunk size is `grain.chunk_size(total matching rows)`; every table
@@ -162,8 +169,8 @@ schedule.run(&mut world, &pool)?;                      // every frame
 
   ```
   before the frame                       during the frame (graph Resources)
-  table k: Vec<Position> ──swap──►  Columns<Position>.tables[k]   (RwLock, read or written)
-  table k: Vec<Velocity> ──swap──►  Columns<Velocity>.tables[k]
+  store of Position      ──swap──►  Columns<Position>             (RwLock, read or written)
+  store of Velocity      ──swap──►  Columns<Velocity>
   the World (types, entities,  ──►  WorldSlot(World)             (read by every system)
              lent columns empty)
   user resources               ──►  T                             (RwLock)
@@ -171,9 +178,9 @@ schedule.run(&mut world, &pool)?;                      // every frame
 
   Only the component types some system uses are lent. The world's resources already are a
   `pragma_core` `Resources`, which also holds the `Columns<T>` slots and the world slot between
-  frames, so the frame needs no allocation once the slots exist: lending is `mem::swap` of each
-  table's `Vec<T>` with an empty one, and the slots grow (`try_reserve`) only when new tables
-  appear — before anything is lent, so an `OutOfMemory` leaves the world untouched. After the
+  frames, so the frame needs no allocation once they exist: lending is one `mem::swap` per
+  component type, whatever the number of tables (DECISIONS #46). Before anything is lent, every
+  system's query caches take in the new tables, so an `OutOfMemory` leaves the world untouched. After the
   frame, successful or not, the same swaps put everything back. Structural changes cannot
   happen during a frame (systems get slices, never a `Vec` or `&mut World`); systems record
   them as deferred commands, applied at the sync point after the columns are back (below).
@@ -181,12 +188,11 @@ schedule.run(&mut world, &pool)?;                      // every frame
   for the system's whole run, so the graph's locks are taken once per system, never per row; a
   lock is never waited on because the graph only runs non-conflicting systems together. The
   view updates its archetype cache from the world slot and walks the matching tables in
-  ascending order, splitting the `&mut [Vec<T>]` of a written type off table by table, as
-  `iter_mut` on the world does (no `unsafe`, DECISIONS #13 unchanged). `par_for_each(_mut)` use
+  ascending order, as `iter_mut` on the world does. `par_for_each(_mut)` use
   the same chunks as queries, on the pool the frame runs on.
-- **One iteration path (1.0.x patch, DECISIONS #41).** Queries and views differ only in where a
-  table's rows come from: the tables of a shared world, of an exclusively borrowed world, or the
-  columns lent to the system. Each of the three is a small internal `Tables` source; one generic
+- **One iteration path (1.0.x patch, DECISIONS #41, #46).** Queries and views differ only in where
+  the stores come from: a shared world, an exclusively borrowed world, or the guards of a system.
+  From there one internal `Tables` source gives the rows table by table; one generic
   `Rows` iterator (behind `QueryIter`, `QueryIterMut`, `ViewIter`) does the table switch, the
   row mask and `fold`, and one `run` does the parallel chunks.
 - **Errors.** A missing resource is `EcsError::MissingResource` before any system runs. A system
@@ -258,7 +264,7 @@ fn mourn(mut deaths: EventReader<Death>) { for death in deaths.read() { /* next 
 ### Change detection (M4, DECISIONS #27, #28)
 
 - **Ticks.** Every row of every column has an added and a changed tick (`u64`, never
-  wrapping), in two `Vec`s next to the values (separate, so that a write touches only the changed
+  wrapping), in two arrays next to the values (separate, so that a write touches only the changed
   ticks), moved and lent together with them. The world has a
   change tick: every mutating world operation (`insert`, `get_mut`, a mutable query call) takes
   a new one. A frame takes one tick per system — the frame's base plus the system's position in
@@ -270,7 +276,8 @@ fn mourn(mut deaths: EventReader<Death>) { for death in deaths.read() { /* next 
   `insert` stamps added and changed for a new component, changed for a replacement.
 - **Filters.** `Added<T>` / `Changed<T>` keep rows whose tick is newer than the tick at which the
   system (or, outside systems, the `Query`) last ran; the first run sees everything. They are row
-  filters: before the data columns are borrowed, the query fills a reusable mask (one byte per
+  filters: before the data columns are borrowed, the query looks, in blocks of rows, for the
+  first newer tick of a table, skips the table if there is none, and from there on fills a reusable mask (one byte per
   row of the matching tables) from the tick columns with shared reads, and the iterators and the
   parallel chunks skip the rows the mask clears. That is how `Query<&mut T, Changed<T>>` reads
   and then writes the same tick column without `unsafe`; in a view the filter reads the ticks

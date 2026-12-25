@@ -1,5 +1,6 @@
 //! Events: double-buffered messages between systems, published at the sync point (DECISIONS
 //! #24, #26).
+#![forbid(unsafe_code)]
 
 use std::any::TypeId;
 use std::fmt;

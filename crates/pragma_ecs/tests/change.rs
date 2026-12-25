@@ -20,7 +20,7 @@ mod common;
 
 use common::change::{A, Mover, OBSERVERS, Op, check, decode};
 use pragma_core::prelude::{Grain, PoolConfig, ThreadPool};
-use pragma_ecs::{Changed, EcsError, ResMut, Schedule, View, Without, World};
+use pragma_ecs::{Added, Changed, EcsError, Query, ResMut, Schedule, View, Without, World};
 use proptest::prelude::*;
 
 fn op() -> impl Strategy<Value = Op> {
@@ -141,4 +141,47 @@ fn a_system_sees_every_change_exactly_once_in_either_order() {
     assert_eq!(count(&after[..4]), count(&before[1..5]));
     assert_eq!(run(false, 4), after);
     assert_eq!(run(true, 4), before);
+}
+
+/// The filters look for the first new tick in blocks of rows: changes anywhere in a table of
+/// several blocks, and in several filters, give exactly the changed rows.
+#[test]
+fn changes_anywhere_in_a_large_table_are_found() {
+    let mut world = World::new();
+    let entities: Vec<_> = (0..300_u32)
+        .map(|i| world.spawn_bundle((i, u64::from(i))).unwrap())
+        .collect();
+    let mut one = Query::<&u32, Changed<u32>>::new().unwrap();
+    let mut both = Query::<&u32, (Changed<u64>, Changed<u32>)>::new().unwrap();
+    let mut added = Query::<&u32, Added<u32>>::new().unwrap();
+    assert_eq!(one.iter(&world).unwrap().count(), 300);
+    assert_eq!(both.iter(&world).unwrap().count(), 300);
+    assert_eq!(added.iter(&world).unwrap().count(), 300);
+    let sets: [(&[u32], &[u32]); 7] = [
+        (&[], &[]),
+        (&[0], &[0]),
+        (&[127, 128], &[128]),
+        (&[299], &[299]),
+        (&[0, 255, 256, 299], &[1, 256, 298]),
+        (&[5], &[290]),
+        (&[290], &[]),
+    ];
+    for (small, large) in sets {
+        for i in small {
+            *world.get_mut::<u32>(entities[*i as usize]).unwrap() = *i;
+        }
+        for i in large {
+            *world.get_mut::<u64>(entities[*i as usize]).unwrap() = 0;
+        }
+        let rows: Vec<u32> = one.iter(&world).unwrap().copied().collect();
+        assert_eq!(rows, small);
+        let rows: Vec<u32> = both.iter(&world).unwrap().copied().collect();
+        let expected: Vec<u32> = small
+            .iter()
+            .filter(|i| large.contains(i))
+            .copied()
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(added.iter(&world).unwrap().count(), 0);
+    }
 }

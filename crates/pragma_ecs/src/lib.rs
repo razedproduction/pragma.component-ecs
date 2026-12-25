@@ -53,7 +53,8 @@
 //! ```
 //!
 //! Every operation that grows storage reserves memory with `try_reserve` and reports a failure
-//! as [`EcsError::OutOfMemory`] instead of aborting; the library contains no `unsafe` code.
+//! as [`EcsError::OutOfMemory`] instead of aborting. `unsafe` code is confined to one private
+//! module, the rows of a component column; every other file forbids it.
 //!
 //! ## Semver guarantees
 //!
@@ -205,7 +206,8 @@
 //! assert_eq!(engine.frame(1.0 / 60.0, false)?, 101);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-#![forbid(unsafe_code)]
+// Every file but `raw.rs` forbids `unsafe` itself; the audit checks it (DECISIONS #46).
+#![deny(unsafe_code)]
 
 mod access;
 mod archetype;
@@ -220,8 +222,11 @@ mod fetch;
 mod hash;
 mod lend;
 mod query;
+#[allow(unsafe_code, reason = "the storage of the columns, DECISIONS #46")]
+mod raw;
 mod resource;
 mod schedule;
+mod store;
 mod system;
 mod world;
 

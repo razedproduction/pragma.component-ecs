@@ -1,5 +1,6 @@
 //! Change detection: [`Mut<T>`] records writes in the change ticks of its row (DECISIONS #27,
 //! #28); the [`Added`](crate::Added) and [`Changed`](crate::Changed) filters read them.
+#![forbid(unsafe_code)]
 
 use std::fmt;
 use std::iter::Zip;
@@ -119,6 +120,11 @@ impl<'w, T> MutSlice<'w, T> {
             ticks,
             tick,
         })
+    }
+
+    /// Number of rows.
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
     }
 
     /// Splits the rows at `mid` (clamped to the row count).

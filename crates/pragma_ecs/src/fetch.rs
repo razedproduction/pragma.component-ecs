@@ -1,27 +1,29 @@
 //! What a query yields ([`QueryData`]) and which entities it visits ([`QueryFilter`]).
 //!
-//! Borrowing the columns of one table without `unsafe` (DECISIONS #13): the table's columns are
-//! walked once with `iter_mut` and offered, as [`ColumnRef`]s, to every element of the query. A
-//! write takes the exclusive reference, a read turns it into a shared one that further reads
-//! copy. Each element then downcasts its column into a slice, and the rows of a table are the
-//! element slices iterated in lockstep.
+//! A query works on whole stores (DECISIONS #46): when it starts, each of its elements takes the
+//! columns its component type has in *all* tables, as a typed slice, and then visits its tables
+//! by the column numbers the query cached. Borrowing the stores without `unsafe` (DECISIONS #13):
+//! they are walked once with `iter_mut` and offered, as [`StoreRef`]s, to every element. A write
+//! takes the exclusive reference, a read turns it into a shared one that further reads copy.
+//! The rows of a table are the element slices iterated in lockstep.
 //!
 //! Row filters ([`Added`], [`Changed`]) do not take part in that pass: they fill a mask of the
 //! passing rows from the tick columns before the data columns are borrowed (DECISIONS #28).
+#![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
 use std::iter::Copied;
 use std::marker::PhantomData;
-use std::{mem, slice};
+use std::slice;
 
 use pragma_core::graph::{self, TaskContext};
 
 use crate::access::{Access, AccessKind};
 use crate::change::{Mut, MutIter, MutSlice};
-use crate::component::{ColumnData, Ticks};
-use crate::lend::Columns;
-use crate::{Component, EcsError, Entity};
+use crate::raw::ColumnData;
+use crate::store::{ABSENT, Columns, index};
+use crate::{Component, EcsError, Entity, World};
 
 mod sealed {
     /// Keeps [`QueryData`](super::QueryData) and [`QueryFilter`](super::QueryFilter) closed:
@@ -31,40 +33,44 @@ mod sealed {
 
 pub(crate) use sealed::Sealed;
 
-/// A column of a table offered to the elements of a query: still exclusive, or already shared
-/// by a reading element.
+/// A store offered to the elements of a query: still exclusive, or already shared by a reading
+/// element.
 #[doc(hidden)]
 #[derive(Debug)]
-pub enum ColumnRef<'w> {
-    /// Nobody has taken the column yet.
+pub enum StoreRef<'w> {
+    /// Nobody has taken the store yet.
     Unique(&'w mut dyn Any),
     /// A reading element has taken it; other reads copy the reference.
     Shared(&'w dyn Any),
 }
 
-/// Takes `column` for reading, leaving a shared reference for other readers.
-fn take_shared<'w, T: Component>(column: &mut Option<ColumnRef<'w>>) -> Option<&'w [T]> {
-    let shared: &'w dyn Any = match column.take()? {
-        ColumnRef::Unique(c) => c,
-        ColumnRef::Shared(c) => c,
+/// Takes `store` for reading, leaving a shared reference for other readers.
+fn take_shared<'w, T: Component>(store: &mut Option<StoreRef<'w>>) -> Option<&'w Columns<T>> {
+    let shared: &'w dyn Any = match store.take()? {
+        StoreRef::Unique(c) => c,
+        StoreRef::Shared(c) => c,
     };
-    *column = Some(ColumnRef::Shared(shared));
-    shared
-        .downcast_ref::<ColumnData<T>>()
-        .map(ColumnData::values)
+    *store = Some(StoreRef::Shared(shared));
+    shared.downcast_ref()
 }
 
-/// Takes `column` for writing; `None` (the column left as is) if a reader already shares it.
-fn take_unique<'w, T: Component>(
-    column: &mut Option<ColumnRef<'w>>,
-) -> Option<(&'w mut [T], &'w mut [u64])> {
-    match column.take()? {
-        ColumnRef::Unique(c) => c.downcast_mut::<ColumnData<T>>().map(ColumnData::parts_mut),
-        shared @ ColumnRef::Shared(_) => {
-            *column = Some(shared);
+/// Takes `store` for writing; `None` (the store left as is) if a reader already shares it.
+fn take_unique<'w, T: Component>(store: &mut Option<StoreRef<'w>>) -> Option<&'w mut Columns<T>> {
+    match store.take()? {
+        StoreRef::Unique(c) => c.downcast_mut(),
+        shared @ StoreRef::Shared(_) => {
+            *store = Some(shared);
             None
         }
     }
+}
+
+/// The column number of a component type in one table, if the table has the type.
+type SlotOf<'a> = dyn Fn(TypeId) -> Option<u32> + 'a;
+
+/// Appends the number of the table's column of `T` to `slots`.
+fn locate<T: Component>(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+    slots.push(table(TypeId::of::<T>()).unwrap_or(ABSENT));
 }
 
 /// What a [`Query`](crate::Query) yields for every matching entity.
@@ -107,9 +113,17 @@ pub trait QueryData: Sealed {
     /// The value yielded per entity; `'w` is the borrow of the world.
     type Item<'w>;
 
-    /// Columns offered so far for one table.
+    /// The stores taken so far.
     #[doc(hidden)]
     type State<'w>: Default;
+
+    /// The columns of every table, visited in ascending table order.
+    #[doc(hidden)]
+    type Cursor<'w>;
+
+    /// The number of columns the element reads or writes per table.
+    #[doc(hidden)]
+    const COLUMNS: usize;
 
     /// The rows of one table (or of a chunk of it): one slice per element.
     #[doc(hidden)]
@@ -131,15 +145,25 @@ pub trait QueryData: Sealed {
     #[doc(hidden)]
     fn matches(types: &[TypeId]) -> bool;
 
-    /// Offers the column of type `ty`; the element takes it if it needs it.
+    /// Appends the numbers of the element's [`COLUMNS`](Self::COLUMNS) columns in `table`.
     #[doc(hidden)]
-    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, column: &mut Option<ColumnRef<'w>>);
+    fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>);
 
-    /// The rows of the table once every column was offered; `None` if a needed column is
-    /// missing. A write is stamped with the change tick `tick`.
+    /// Offers the store of the component type `ty`; the element takes it if it needs it.
     #[doc(hidden)]
-    fn finish<'w>(
-        state: Self::State<'w>,
+    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, store: &mut Option<StoreRef<'w>>);
+
+    /// Starts walking the stores taken; one that is missing has no columns.
+    #[doc(hidden)]
+    fn cursor<'w>(state: Self::State<'w>) -> Self::Cursor<'w>;
+
+    /// The rows of the next table, whose column numbers are the next in `slots` and whose row
+    /// entities are `entities`; `None` if a needed column is missing. A write is stamped with
+    /// the change tick `tick`.
+    #[doc(hidden)]
+    fn rows<'w>(
+        cursor: &mut Self::Cursor<'w>,
+        slots: &mut slice::Iter<'_, u32>,
         entities: &'w [Entity],
         tick: u64,
     ) -> Option<Self::Slice<'w>>;
@@ -152,65 +176,63 @@ pub trait QueryData: Sealed {
     #[doc(hidden)]
     fn iter<'w>(slice: Self::Slice<'w>) -> Self::Iter<'w>;
 
-    /// The borrows of the lent columns a system holds during a frame (DECISIONS #18).
+    /// The borrows of the lent stores a system holds during a frame (DECISIONS #18).
     #[doc(hidden)]
     type Guard<'w>;
 
-    /// Walks the lent columns table by table, in ascending table order.
-    #[doc(hidden)]
-    type Cursor<'a>;
-
-    /// Borrows the element's lent columns from the frame graph.
+    /// Borrows the element's lent stores from the frame graph.
     #[doc(hidden)]
     fn acquire<'w>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError>;
 
-    /// The lent change ticks of component type `ty` in table `table`, if the element holds them.
+    /// The lent store of `T`, if the element holds it.
     #[doc(hidden)]
-    fn lent_ticks<'a>(guard: &'a Self::Guard<'_>, ty: TypeId, table: usize) -> Option<Ticks<'a>>;
+    fn held<'a, T: Component>(guard: &'a Self::Guard<'_>) -> Option<&'a Columns<T>>;
 
-    /// Starts walking the borrowed columns.
+    /// Starts walking the lent stores.
     #[doc(hidden)]
-    fn cursor<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a>;
-
-    /// The rows of table `id` (ids ascending between calls), whose row entities are `entities`;
-    /// `None` if a needed column is missing. A write is stamped with `tick`.
-    #[doc(hidden)]
-    fn lent<'a>(
-        cursor: &mut Self::Cursor<'a>,
-        id: usize,
-        entities: &'a [Entity],
-        tick: u64,
-    ) -> Option<Self::Slice<'a>>;
+    fn lent<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a>;
 }
 
-/// The slot of table `id` in lent columns, if it holds the table's rows.
-fn lent_shared<T>(columns: &[ColumnData<T>], id: usize, rows: usize) -> Option<&[T]> {
-    columns
-        .get(id)
-        .map(ColumnData::values)
-        .filter(|column| column.len() == rows)
+/// The store of `U` as the one of `T`, if they are the same type.
+fn same_store<T: Component, U: Component>(store: &Columns<U>) -> Option<&Columns<T>> {
+    (store as &dyn Any).downcast_ref()
 }
 
-/// The lent ticks of `T` in table `table`, if `ty` is `T`.
-fn lent_ticks_of<T: Component>(
-    columns: &Columns<T>,
-    ty: TypeId,
-    table: usize,
-) -> Option<Ticks<'_>> {
-    if ty == TypeId::of::<T>() {
-        columns.tables().get(table).map(ColumnData::ticks)
-    } else {
-        None
-    }
+/// The values of the next column of a reading element, if it holds the table's rows.
+#[inline(always)]
+fn next_shared<'w, T>(
+    columns: &'w [ColumnData<T>],
+    slots: &mut slice::Iter<'_, u32>,
+    rows: usize,
+) -> Option<&'w [T]> {
+    let column = columns.get(index(*slots.next()?))?;
+    Some(column.values()).filter(|values| values.len() == rows)
 }
 
-/// Walks lent columns for writing: the slots are split off one table at a time.
+/// Walks the columns of one component type for writing.
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct MutCursor<'a, T> {
-    rest: &'a mut [ColumnData<T>],
-    /// The table id of `rest[0]`.
-    offset: usize,
+pub struct MutCursor<'w, T> {
+    rest: slice::IterMut<'w, ColumnData<T>>,
+    /// The number of the first column of `rest`.
+    next: u32,
+}
+
+impl<'w, T> MutCursor<'w, T> {
+    fn new(columns: &'w mut [ColumnData<T>]) -> Self {
+        Self {
+            rest: columns.iter_mut(),
+            next: 0,
+        }
+    }
+
+    /// The column `slot`; the numbers must ascend between calls.
+    #[inline(always)]
+    fn advance(&mut self, slot: u32) -> Option<&'w mut ColumnData<T>> {
+        let column = self.rest.nth(index(slot.checked_sub(self.next)?))?;
+        self.next = slot.saturating_add(1);
+        Some(column)
+    }
 }
 
 /// A [`QueryData`] that only reads, so it can run on a shared `&World`
@@ -269,22 +291,56 @@ pub trait QueryFilter: Sealed {
     #[doc(hidden)]
     fn declare(access: &mut Access) -> Result<(), EcsError>;
 
-    /// Clears the entries of `mask` (one per row of a matching table) whose row fails the
-    /// filter; `ticks` looks up the change ticks of the table's column of a type.
+    /// The number of tick columns the filter reads per table.
     #[doc(hidden)]
-    fn mask<'a>(ticks: &dyn Fn(TypeId) -> Option<Ticks<'a>>, last_run: u64, mask: &mut [bool]);
+    const COLUMNS: usize;
 
-    /// The borrows of lent tick columns a system holds during a frame.
+    /// The tick columns of every table.
+    #[doc(hidden)]
+    type Ticks<'w>: Copy;
+
+    /// Appends the numbers of the filter's [`COLUMNS`](Self::COLUMNS) columns in `table`.
+    #[doc(hidden)]
+    fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>);
+
+    /// The tick columns of a world.
+    #[doc(hidden)]
+    fn ticks(world: &World) -> Self::Ticks<'_>;
+
+    /// A row of a matching table, whose column numbers are the next in `slots`, before which no
+    /// row passes the filter; `None` if no row at all does.
+    #[doc(hidden)]
+    fn first_pass(
+        ticks: Self::Ticks<'_>,
+        slots: &mut slice::Iter<'_, u32>,
+        last_run: u64,
+    ) -> Option<usize>;
+
+    /// Clears the entries of `mask` (one per row, from the row `first` on, of a matching table,
+    /// whose column numbers are the next in `slots`) whose row fails the filter.
+    #[doc(hidden)]
+    fn mask(
+        ticks: Self::Ticks<'_>,
+        slots: &mut slice::Iter<'_, u32>,
+        last_run: u64,
+        first: usize,
+        mask: &mut [bool],
+    );
+
+    /// The borrows of lent stores a system holds during a frame.
     #[doc(hidden)]
     type Guard<'w>;
 
-    /// Borrows the lent columns the filter reads that the data `Q` does not already hold.
+    /// Borrows the lent stores the filter reads that the data `Q` does not already hold.
     #[doc(hidden)]
     fn acquire<'w, Q: QueryData>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError>;
 
-    /// The lent change ticks of component type `ty` in table `table`, if the filter holds them.
+    /// The tick columns in the lent stores of the filter or of the data `Q`.
     #[doc(hidden)]
-    fn lent_ticks<'a>(guard: &'a Self::Guard<'_>, ty: TypeId, table: usize) -> Option<Ticks<'a>>;
+    fn lent<'a, Q: QueryData>(
+        guard: &'a Self::Guard<'_>,
+        data: &'a Q::Guard<'_>,
+    ) -> Self::Ticks<'a>;
 }
 
 fn has<T: Component>(types: &[TypeId]) -> bool {
@@ -295,9 +351,12 @@ impl<T: Component> Sealed for &T {}
 
 impl<T: Component> QueryData for &T {
     type Item<'w> = &'w T;
-    type State<'w> = Option<&'w [T]>;
+    type State<'w> = Option<&'w Columns<T>>;
+    type Cursor<'w> = &'w [ColumnData<T>];
     type Slice<'w> = &'w [T];
     type Iter<'w> = slice::Iter<'w, T>;
+
+    const COLUMNS: usize = 1;
 
     fn declare(access: &mut Access) -> Result<(), EcsError> {
         access.add_component::<T>(AccessKind::Read)
@@ -311,19 +370,28 @@ impl<T: Component> QueryData for &T {
         has::<T>(types)
     }
 
-    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, column: &mut Option<ColumnRef<'w>>) {
+    fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+        locate::<T>(table, slots);
+    }
+
+    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, store: &mut Option<StoreRef<'w>>) {
         if ty == TypeId::of::<T>() && state.is_none() {
-            *state = take_shared(column);
+            *state = take_shared(store);
         }
     }
 
-    fn finish<'w>(
-        state: Self::State<'w>,
+    fn cursor<'w>(state: Self::State<'w>) -> Self::Cursor<'w> {
+        state.map_or(&[], Columns::tables)
+    }
+
+    #[inline(always)]
+    fn rows<'w>(
+        cursor: &mut Self::Cursor<'w>,
+        slots: &mut slice::Iter<'_, u32>,
         entities: &'w [Entity],
         _: u64,
     ) -> Option<Self::Slice<'w>> {
-        debug_assert!(state.is_none_or(|s| s.len() == entities.len()));
-        state
+        next_shared(cursor, slots, entities.len())
     }
 
     fn split_at<'w>(slice: Self::Slice<'w>, mid: usize) -> (Self::Slice<'w>, Self::Slice<'w>) {
@@ -335,27 +403,17 @@ impl<T: Component> QueryData for &T {
     }
 
     type Guard<'w> = graph::Res<'w, Columns<T>>;
-    type Cursor<'a> = &'a [ColumnData<T>];
 
     fn acquire<'w>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError> {
         ctx.read::<Columns<T>>().map_err(EcsError::graph)
     }
 
-    fn lent_ticks<'a>(guard: &'a Self::Guard<'_>, ty: TypeId, table: usize) -> Option<Ticks<'a>> {
-        lent_ticks_of(guard, ty, table)
+    fn held<'a, U: Component>(guard: &'a Self::Guard<'_>) -> Option<&'a Columns<U>> {
+        same_store::<U, T>(guard)
     }
 
-    fn cursor<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
+    fn lent<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
         guard.tables()
-    }
-
-    fn lent<'a>(
-        cursor: &mut Self::Cursor<'a>,
-        id: usize,
-        entities: &'a [Entity],
-        _: u64,
-    ) -> Option<Self::Slice<'a>> {
-        lent_shared(cursor, id, entities.len())
     }
 }
 
@@ -365,9 +423,12 @@ impl<T: Component> Sealed for &mut T {}
 
 impl<T: Component> QueryData for &mut T {
     type Item<'w> = Mut<'w, T>;
-    type State<'w> = Option<(&'w mut [T], &'w mut [u64])>;
+    type State<'w> = Option<&'w mut Columns<T>>;
+    type Cursor<'w> = MutCursor<'w, T>;
     type Slice<'w> = MutSlice<'w, T>;
     type Iter<'w> = MutIter<'w, T>;
+
+    const COLUMNS: usize = 1;
 
     fn declare(access: &mut Access) -> Result<(), EcsError> {
         access.add_component::<T>(AccessKind::Write)
@@ -381,20 +442,29 @@ impl<T: Component> QueryData for &mut T {
         has::<T>(types)
     }
 
-    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, column: &mut Option<ColumnRef<'w>>) {
+    fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+        locate::<T>(table, slots);
+    }
+
+    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, store: &mut Option<StoreRef<'w>>) {
         if ty == TypeId::of::<T>() && state.is_none() {
-            *state = take_unique(column);
+            *state = take_unique(store);
         }
     }
 
-    fn finish<'w>(
-        state: Self::State<'w>,
+    fn cursor<'w>(state: Self::State<'w>) -> Self::Cursor<'w> {
+        MutCursor::new(state.map_or(&mut [], Columns::tables_mut))
+    }
+
+    #[inline(always)]
+    fn rows<'w>(
+        cursor: &mut Self::Cursor<'w>,
+        slots: &mut slice::Iter<'_, u32>,
         entities: &'w [Entity],
         tick: u64,
     ) -> Option<Self::Slice<'w>> {
-        let (values, ticks) = state?;
-        debug_assert_eq!(values.len(), entities.len());
-        MutSlice::new(values, ticks, tick)
+        let (values, ticks) = cursor.advance(*slots.next()?)?.parts_mut();
+        MutSlice::new(values, ticks, tick).filter(|rows| rows.len() == entities.len())
     }
 
     fn split_at<'w>(slice: Self::Slice<'w>, mid: usize) -> (Self::Slice<'w>, Self::Slice<'w>) {
@@ -406,39 +476,17 @@ impl<T: Component> QueryData for &mut T {
     }
 
     type Guard<'w> = graph::ResMut<'w, Columns<T>>;
-    type Cursor<'a> = MutCursor<'a, T>;
 
     fn acquire<'w>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError> {
         ctx.write::<Columns<T>>().map_err(EcsError::graph)
     }
 
-    fn lent_ticks<'a>(guard: &'a Self::Guard<'_>, ty: TypeId, table: usize) -> Option<Ticks<'a>> {
-        lent_ticks_of(guard, ty, table)
+    fn held<'a, U: Component>(guard: &'a Self::Guard<'_>) -> Option<&'a Columns<U>> {
+        same_store::<U, T>(guard)
     }
 
-    fn cursor<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
-        MutCursor {
-            rest: guard.tables_mut(),
-            offset: 0,
-        }
-    }
-
-    fn lent<'a>(
-        cursor: &mut Self::Cursor<'a>,
-        id: usize,
-        entities: &'a [Entity],
-        tick: u64,
-    ) -> Option<Self::Slice<'a>> {
-        let rest = mem::take(&mut cursor.rest);
-        let skip = id.checked_sub(cursor.offset)?.min(rest.len());
-        let (column, rest) = rest.split_at_mut(skip).1.split_first_mut()?;
-        cursor.rest = rest;
-        cursor.offset = id.saturating_add(1);
-        if column.len() != entities.len() {
-            return None;
-        }
-        let (values, ticks) = column.parts_mut();
-        MutSlice::new(values, ticks, tick)
+    fn lent<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
+        MutCursor::new(guard.tables_mut())
     }
 }
 
@@ -475,9 +523,12 @@ impl<T: Component> Sealed for Option<&T> {}
 
 impl<T: Component> QueryData for Option<&T> {
     type Item<'w> = Option<&'w T>;
-    type State<'w> = Option<&'w [T]>;
+    type State<'w> = Option<&'w Columns<T>>;
+    type Cursor<'w> = &'w [ColumnData<T>];
     type Slice<'w> = OptionSlice<'w, T>;
     type Iter<'w> = OptionIter<'w, T>;
+
+    const COLUMNS: usize = 1;
 
     fn declare(access: &mut Access) -> Result<(), EcsError> {
         access.add_component::<T>(AccessKind::Read)
@@ -491,18 +542,27 @@ impl<T: Component> QueryData for Option<&T> {
         true
     }
 
-    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, column: &mut Option<ColumnRef<'w>>) {
-        <&T>::offer(state, ty, column);
+    fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+        locate::<T>(table, slots);
     }
 
-    fn finish<'w>(
-        state: Self::State<'w>,
+    fn offer<'w>(state: &mut Self::State<'w>, ty: TypeId, store: &mut Option<StoreRef<'w>>) {
+        <&T>::offer(state, ty, store);
+    }
+
+    fn cursor<'w>(state: Self::State<'w>) -> Self::Cursor<'w> {
+        <&T>::cursor(state)
+    }
+
+    #[inline(always)]
+    fn rows<'w>(
+        cursor: &mut Self::Cursor<'w>,
+        slots: &mut slice::Iter<'_, u32>,
         entities: &'w [Entity],
         _: u64,
     ) -> Option<Self::Slice<'w>> {
-        debug_assert!(state.is_none_or(|s| s.len() == entities.len()));
         Some(OptionSlice {
-            values: state,
+            values: next_shared(cursor, slots, entities.len()),
             len: entities.len(),
         })
     }
@@ -537,31 +597,17 @@ impl<T: Component> QueryData for Option<&T> {
     }
 
     type Guard<'w> = graph::Res<'w, Columns<T>>;
-    type Cursor<'a> = &'a [ColumnData<T>];
 
     fn acquire<'w>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError> {
         <&T>::acquire(ctx)
     }
 
-    fn lent_ticks<'a>(guard: &'a Self::Guard<'_>, ty: TypeId, table: usize) -> Option<Ticks<'a>> {
-        lent_ticks_of(guard, ty, table)
+    fn held<'a, U: Component>(guard: &'a Self::Guard<'_>) -> Option<&'a Columns<U>> {
+        same_store::<U, T>(guard)
     }
 
-    fn cursor<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
+    fn lent<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
         guard.tables()
-    }
-
-    fn lent<'a>(
-        cursor: &mut Self::Cursor<'a>,
-        id: usize,
-        entities: &'a [Entity],
-        _: u64,
-    ) -> Option<Self::Slice<'a>> {
-        // A table without `T` has an empty slot; with rows, its length tells them apart.
-        Some(OptionSlice {
-            values: lent_shared(cursor, id, entities.len()),
-            len: entities.len(),
-        })
     }
 }
 
@@ -572,8 +618,11 @@ impl Sealed for Entity {}
 impl QueryData for Entity {
     type Item<'w> = Entity;
     type State<'w> = ();
+    type Cursor<'w> = ();
     type Slice<'w> = &'w [Entity];
     type Iter<'w> = Copied<slice::Iter<'w, Entity>>;
+
+    const COLUMNS: usize = 0;
 
     fn declare(_: &mut Access) -> Result<(), EcsError> {
         Ok(())
@@ -587,9 +636,19 @@ impl QueryData for Entity {
         true
     }
 
-    fn offer<'w>(_: &mut Self::State<'w>, _: TypeId, _: &mut Option<ColumnRef<'w>>) {}
+    fn locate(_: &SlotOf<'_>, _: &mut Vec<u32>) {}
 
-    fn finish<'w>((): Self::State<'w>, entities: &'w [Entity], _: u64) -> Option<Self::Slice<'w>> {
+    fn offer<'w>(_: &mut Self::State<'w>, _: TypeId, _: &mut Option<StoreRef<'w>>) {}
+
+    fn cursor<'w>((): Self::State<'w>) -> Self::Cursor<'w> {}
+
+    #[inline(always)]
+    fn rows<'w>(
+        (): &mut Self::Cursor<'w>,
+        _: &mut slice::Iter<'_, u32>,
+        entities: &'w [Entity],
+        _: u64,
+    ) -> Option<Self::Slice<'w>> {
         Some(entities)
     }
 
@@ -602,26 +661,16 @@ impl QueryData for Entity {
     }
 
     type Guard<'w> = ();
-    type Cursor<'a> = ();
 
     fn acquire<'w>(_: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError> {
         Ok(())
     }
 
-    fn lent_ticks<'a>((): &'a Self::Guard<'_>, _: TypeId, _: usize) -> Option<Ticks<'a>> {
+    fn held<'a, T: Component>((): &'a Self::Guard<'_>) -> Option<&'a Columns<T>> {
         None
     }
 
-    fn cursor<'a>((): &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {}
-
-    fn lent<'a>(
-        (): &mut Self::Cursor<'a>,
-        _: usize,
-        entities: &'a [Entity],
-        _: u64,
-    ) -> Option<Self::Slice<'a>> {
-        Some(entities)
-    }
+    fn lent<'a>((): &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {}
 }
 
 impl ReadOnlyQueryData for Entity {}
@@ -639,8 +688,12 @@ macro_rules! tuple_query {
         impl<$($name: QueryData),+> QueryData for ($($name,)+) {
             type Item<'w> = ($($name::Item<'w>,)+);
             type State<'w> = ($($name::State<'w>,)+);
+            type Cursor<'w> = ($($name::Cursor<'w>,)+);
             type Slice<'w> = ($($name::Slice<'w>,)+);
             type Iter<'w> = TupleIter<($($name::Iter<'w>,)+)>;
+
+            #[allow(clippy::arithmetic_side_effects, reason = "a constant: one per element")]
+            const COLUMNS: usize = 0 $(+ $name::COLUMNS)+;
 
             fn declare(access: &mut Access) -> Result<(), EcsError> {
                 $($name::declare(access)?;)+
@@ -655,20 +708,30 @@ macro_rules! tuple_query {
                 $($name::matches(types))&&+
             }
 
+            fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+                $($name::locate(table, slots);)+
+            }
+
             fn offer<'w>(
                 state: &mut Self::State<'w>,
                 ty: TypeId,
-                column: &mut Option<ColumnRef<'w>>,
+                store: &mut Option<StoreRef<'w>>,
             ) {
-                $($name::offer(&mut state.$index, ty, column);)+
+                $($name::offer(&mut state.$index, ty, store);)+
             }
 
-            fn finish<'w>(
-                state: Self::State<'w>,
+            fn cursor<'w>(state: Self::State<'w>) -> Self::Cursor<'w> {
+                ($($name::cursor(state.$index),)+)
+            }
+
+            #[inline(always)]
+            fn rows<'w>(
+                cursor: &mut Self::Cursor<'w>,
+                slots: &mut slice::Iter<'_, u32>,
                 entities: &'w [Entity],
                 tick: u64,
             ) -> Option<Self::Slice<'w>> {
-                Some(($($name::finish(state.$index, entities, tick)?,)+))
+                Some(($($name::rows(&mut cursor.$index, slots, entities, tick)?,)+))
             }
 
             fn split_at<'w>(
@@ -684,31 +747,17 @@ macro_rules! tuple_query {
             }
 
             type Guard<'w> = ($($name::Guard<'w>,)+);
-            type Cursor<'a> = ($($name::Cursor<'a>,)+);
 
             fn acquire<'w>(ctx: &TaskContext<'w>) -> Result<Self::Guard<'w>, EcsError> {
                 Ok(($($name::acquire(ctx)?,)+))
             }
 
-            fn lent_ticks<'a>(
-                guard: &'a Self::Guard<'_>,
-                ty: TypeId,
-                table: usize,
-            ) -> Option<Ticks<'a>> {
-                None$(.or_else(|| $name::lent_ticks(&guard.$index, ty, table)))+
+            fn held<'a, T: Component>(guard: &'a Self::Guard<'_>) -> Option<&'a Columns<T>> {
+                None$(.or_else(|| $name::held(&guard.$index)))+
             }
 
-            fn cursor<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
-                ($($name::cursor(&mut guard.$index),)+)
-            }
-
-            fn lent<'a>(
-                cursor: &mut Self::Cursor<'a>,
-                id: usize,
-                entities: &'a [Entity],
-                tick: u64,
-            ) -> Option<Self::Slice<'a>> {
-                Some(($($name::lent(&mut cursor.$index, id, entities, tick)?,)+))
+            fn lent<'a>(guard: &'a mut Self::Guard<'_>) -> Self::Cursor<'a> {
+                ($($name::lent(&mut guard.$index),)+)
             }
         }
 
@@ -735,12 +784,39 @@ macro_rules! tuple_query {
                 Ok(())
             }
 
-            fn mask<'a>(
-                ticks: &dyn Fn(TypeId) -> Option<Ticks<'a>>,
+            #[allow(clippy::arithmetic_side_effects, reason = "a constant: one per filter")]
+            const COLUMNS: usize = 0 $(+ $name::COLUMNS)+;
+
+            type Ticks<'w> = ($($name::Ticks<'w>,)+);
+
+            fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+                $($name::locate(table, slots);)+
+            }
+
+            fn ticks(world: &World) -> Self::Ticks<'_> {
+                ($($name::ticks(world),)+)
+            }
+
+            #[inline(always)]
+            fn first_pass(
+                ticks: Self::Ticks<'_>,
+                slots: &mut slice::Iter<'_, u32>,
                 last_run: u64,
+            ) -> Option<usize> {
+                // All before the first `?`: every filter takes its numbers.
+                let first = ($($name::first_pass(ticks.$index, slots, last_run),)+);
+                Some(0_usize$(.max(first.$index?))+)
+            }
+
+            #[inline(always)]
+            fn mask(
+                ticks: Self::Ticks<'_>,
+                slots: &mut slice::Iter<'_, u32>,
+                last_run: u64,
+                first: usize,
                 mask: &mut [bool],
             ) {
-                $($name::mask(ticks, last_run, mask);)+
+                $($name::mask(ticks.$index, slots, last_run, first, mask);)+
             }
 
             type Guard<'w> = ($($name::Guard<'w>,)+);
@@ -751,12 +827,11 @@ macro_rules! tuple_query {
                 Ok(($($name::acquire::<Q>(ctx)?,)+))
             }
 
-            fn lent_ticks<'a>(
+            fn lent<'a, Q: QueryData>(
                 guard: &'a Self::Guard<'_>,
-                ty: TypeId,
-                table: usize,
-            ) -> Option<Ticks<'a>> {
-                None$(.or_else(|| $name::lent_ticks(&guard.$index, ty, table)))+
+                data: &'a Q::Guard<'_>,
+            ) -> Self::Ticks<'a> {
+                ($($name::lent::<Q>(&guard.$index, data),)+)
             }
         }
     };
@@ -782,7 +857,19 @@ macro_rules! table_filter {
             Ok(())
         }
 
-        fn mask<'a>(_: &dyn Fn(TypeId) -> Option<Ticks<'a>>, _: u64, _: &mut [bool]) {}
+        const COLUMNS: usize = 0;
+
+        type Ticks<'w> = ();
+
+        fn locate(_: &SlotOf<'_>, _: &mut Vec<u32>) {}
+
+        fn ticks(_: &World) -> Self::Ticks<'_> {}
+
+        fn first_pass((): (), _: &mut slice::Iter<'_, u32>, _: u64) -> Option<usize> {
+            Some(0)
+        }
+
+        fn mask((): (), _: &mut slice::Iter<'_, u32>, _: u64, _: usize, _: &mut [bool]) {}
 
         type Guard<'w> = ();
 
@@ -790,8 +877,7 @@ macro_rules! table_filter {
             Ok(())
         }
 
-        fn lent_ticks<'a>((): &'a Self::Guard<'_>, _: TypeId, _: usize) -> Option<Ticks<'a>> {
-            None
+        fn lent<'a, Q: QueryData>((): &'a Self::Guard<'_>, _: &'a Q::Guard<'_>) -> Self::Ticks<'a> {
         }
     };
 }
@@ -803,6 +889,9 @@ impl QueryFilter for () {
         true
     }
 }
+
+/// How many ticks a change filter compares at once while it looks for the first new one.
+const TICK_BLOCK: usize = 128;
 
 /// A [`QueryFilter`]: only entities that have a `T` component, whose value is not read.
 ///
@@ -897,10 +986,46 @@ macro_rules! tick_filter {
             access.add_filter_read::<T>()
         }
 
-        fn mask<'a>(ticks: &dyn Fn(TypeId) -> Option<Ticks<'a>>, last_run: u64, mask: &mut [bool]) {
-            match ticks(TypeId::of::<T>()) {
-                Some(ticks) if ticks.$which.len() == mask.len() => {
-                    for (keep, tick) in mask.iter_mut().zip(ticks.$which) {
+        const COLUMNS: usize = 1;
+
+        type Ticks<'w> = &'w [ColumnData<T>];
+
+        fn locate(table: &SlotOf<'_>, slots: &mut Vec<u32>) {
+            locate::<T>(table, slots);
+        }
+
+        fn ticks(world: &World) -> Self::Ticks<'_> {
+            world.stores().columns::<T>()
+        }
+
+        #[inline(always)]
+        fn first_pass(
+            ticks: Self::Ticks<'_>,
+            slots: &mut slice::Iter<'_, u32>,
+            last_run: u64,
+        ) -> Option<usize> {
+            let column = ticks.get(index(*slots.next()?))?;
+            // In blocks, each without a branch per row, so the loop over a block vectorizes and
+            // the ticks after the first new one are read only once, by `mask`.
+            let block = column.$which().chunks(TICK_BLOCK).position(|block| {
+                let newer = |any, tick: &u64| any | (*tick > last_run);
+                block.iter().fold(false, newer)
+            })?;
+            Some(block.saturating_mul(TICK_BLOCK))
+        }
+
+        #[inline(always)]
+        fn mask(
+            ticks: Self::Ticks<'_>,
+            slots: &mut slice::Iter<'_, u32>,
+            last_run: u64,
+            first: usize,
+            mask: &mut [bool],
+        ) {
+            let column = slots.next().and_then(|slot| ticks.get(index(*slot)));
+            match column.and_then(|column| column.$which().get(first..)) {
+                Some(ticks) if ticks.len() == mask.len() => {
+                    for (keep, tick) in mask.iter_mut().zip(ticks) {
                         // `&=`, not `&&`: no branch, so the loop vectorizes.
                         *keep &= *tick > last_run;
                     }
@@ -921,12 +1046,14 @@ macro_rules! tick_filter {
             }
         }
 
-        fn lent_ticks<'a>(
+        fn lent<'a, Q: QueryData>(
             guard: &'a Self::Guard<'_>,
-            ty: TypeId,
-            table: usize,
-        ) -> Option<Ticks<'a>> {
-            lent_ticks_of(guard.as_ref()?, ty, table)
+            data: &'a Q::Guard<'_>,
+        ) -> Self::Ticks<'a> {
+            guard
+                .as_deref()
+                .or_else(|| Q::held::<T>(data))
+                .map_or(&[], Columns::tables)
         }
     };
 }
@@ -1018,24 +1145,50 @@ impl<T: Component> QueryFilter for Changed<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{ColumnAt, Stores};
 
-    fn column(values: &[u32]) -> ColumnData<u32> {
-        let mut column = ColumnData::default();
-        for (tick, value) in (1..).zip(values) {
-            column.push(*value, tick, tick);
+    /// Stores with one column of `T` per element of `tables`.
+    fn stores<T: Component + Copy>(tables: &[&[T]]) -> Stores {
+        let mut stores = Stores::default();
+        let id = stores
+            .ensure(TypeId::of::<T>(), crate::raw::AnyStore::new::<T>)
+            .unwrap();
+        for (slot, values) in (0..).zip(tables) {
+            stores.get_mut(id).unwrap().push_table(slot);
+            let column = stores
+                .column_mut::<T>(ColumnAt { store: id, slot })
+                .unwrap();
+            for (tick, value) in (1..).zip(*values) {
+                column.push(*value, tick, tick);
+            }
         }
-        column
+        stores
     }
 
     #[test]
-    fn a_shared_column_is_not_handed_out_for_writing() {
-        let mut values = column(&[1, 2]);
-        let mut column = Some(ColumnRef::Unique(&mut values));
-        assert_eq!(take_shared::<u32>(&mut column), Some(&[1, 2][..]));
-        assert_eq!(take_shared::<u32>(&mut column), Some(&[1, 2][..]));
-        assert!(take_unique::<u32>(&mut column).is_none());
-        assert!(matches!(column, Some(ColumnRef::Shared(_))));
-        assert!(take_shared::<u64>(&mut column).is_none());
+    fn a_shared_store_is_not_handed_out_for_writing() {
+        let mut stores = stores::<u32>(&[&[1, 2]]);
+        let plan = [(0, TypeId::of::<u32>())];
+        let mut store = stores.unique(&plan).next().map(|(_, store)| store);
+        for _ in 0..2 {
+            let shared = take_shared::<u32>(&mut store).unwrap();
+            assert_eq!(shared.tables()[0].values(), [1, 2]);
+        }
+        assert!(take_unique::<u32>(&mut store).is_none());
+        assert!(matches!(store, Some(StoreRef::Shared(_))));
+        assert!(take_shared::<u64>(&mut store).is_none());
+    }
+
+    #[test]
+    fn a_writing_cursor_hands_out_every_column_once() {
+        let mut stores = stores::<u32>(&[&[1], &[2], &[3]]);
+        let mut cursor = MutCursor::new(stores.typed_mut::<u32>(0).unwrap().tables_mut());
+        let first = cursor.advance(0).unwrap();
+        assert!(cursor.advance(0).is_none(), "already handed out");
+        let last = cursor.advance(2).unwrap();
+        assert_eq!((first.values(), last.values()), (&[1][..], &[3][..]));
+        assert!(cursor.advance(1).is_none(), "passed");
+        assert!(cursor.advance(ABSENT).is_none());
     }
 
     #[test]
@@ -1065,17 +1218,32 @@ mod tests {
 
     #[test]
     fn tick_filters_clear_failing_rows() {
-        let ticks = column(&[7, 8, 9]);
-        let lookup = |ty: TypeId| (ty == TypeId::of::<u32>()).then(|| ticks.ticks());
+        let mut world = World::new();
+        for value in [7_u32, 8, 9] {
+            world.spawn_bundle((value,)).unwrap();
+        }
         let mut mask = [true, true, false];
-        <Changed<u32> as QueryFilter>::mask(&lookup, 1, &mut mask);
+        <Changed<u32>>::mask(
+            <Changed<u32>>::ticks(&world),
+            &mut [0].iter(),
+            1,
+            0,
+            &mut mask,
+        );
         assert_eq!(mask, [false, true, false]);
+        type Both = (Added<u32>, With<u8>);
         let mut mask = [true; 3];
-        <(Added<u32>, With<u8>) as QueryFilter>::mask(&lookup, 2, &mut mask);
+        Both::mask(Both::ticks(&world), &mut [0].iter(), 2, 0, &mut mask);
         assert_eq!(mask, [false, false, true]);
         // A missing column clears everything.
         let mut mask = [true; 3];
-        <Changed<u64> as QueryFilter>::mask(&lookup, 0, &mut mask);
+        <Changed<u64>>::mask(
+            <Changed<u64>>::ticks(&world),
+            &mut [0].iter(),
+            0,
+            0,
+            &mut mask,
+        );
         assert_eq!(mask, [false; 3]);
         const { assert!(<(With<u8>, Without<u16>) as QueryFilter>::DENSE) };
         const { assert!(!<(With<u8>, Changed<u16>) as QueryFilter>::DENSE) };

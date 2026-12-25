@@ -1,4 +1,5 @@
 //! The crate's error type.
+#![forbid(unsafe_code)]
 
 use pragma_core::graph::GraphError;
 use pragma_core::jobs::JobError;

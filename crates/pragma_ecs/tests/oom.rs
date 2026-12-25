@@ -12,6 +12,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 
 use pragma_core::prelude::{PoolConfig, ThreadPool};
 use pragma_ecs::{
@@ -26,11 +27,21 @@ thread_local! {
     // Const initialization: accessing it from the allocator does not allocate by itself.
     static FAIL: Cell<bool> = const { Cell::new(false) };
     static REFUSE: Cell<u32> = const { Cell::new(0) };
+    // Allocations that still succeed before `REFUSE` counts.
+    static GRANT: Cell<u32> = const { Cell::new(0) };
 }
 
 fn failing() -> bool {
     if FAIL.try_with(Cell::get).unwrap_or(false) {
         return true;
+    }
+    let granted = GRANT.try_with(|grant| {
+        let left = grant.get();
+        grant.set(left.saturating_sub(1));
+        left > 0
+    });
+    if granted.unwrap_or(false) {
+        return false;
     }
     REFUSE
         .try_with(|refuse| {
@@ -84,6 +95,16 @@ fn refusing_once<R>(f: impl FnOnce() -> R) -> R {
     let result = f();
     REFUSE.with(|refuse| refuse.set(0));
     result
+}
+
+/// Runs `f` with one refused allocation: the first after `granted` ones succeeded. Also whether
+/// `f` got that far.
+fn refusing_after<R>(granted: u32, f: impl FnOnce() -> R) -> (R, bool) {
+    GRANT.with(|grant| grant.set(granted));
+    REFUSE.with(|refuse| refuse.set(1));
+    let result = f();
+    GRANT.with(|grant| grant.set(0));
+    (result, REFUSE.with(|refuse| refuse.replace(0)) == 0)
 }
 
 #[derive(Debug, PartialEq)]
@@ -411,4 +432,37 @@ fn reuse_moves_and_lookups_do_not_allocate() {
         assert!(!world.contains(entities[2]));
     });
     assert_eq!(world.len(), 3);
+}
+
+/// Three buffers grow per column (values and two tick columns), and the entity list: whichever
+/// allocation fails, no component is lost or dropped twice and the next try succeeds.
+#[test]
+fn a_column_that_fails_to_grow_halfway_keeps_its_rows() {
+    let value = Arc::new(());
+    for granted in 0..32 {
+        let mut world = World::new();
+        // Until the next row of the {Arc, B} table needs memory in every column.
+        let entities: Vec<_> = (0..4)
+            .map(|i| world.spawn_bundle((Arc::clone(&value), B(i))).unwrap())
+            .collect();
+        let lone = world.spawn_bundle((B(9),)).unwrap();
+        let bundle = (Arc::clone(&value), B(4));
+        let (spawned, refused) = refusing_after(granted, || world.spawn_bundle(bundle));
+        assert_eq!(spawned.is_err(), refused, "{granted}: {spawned:?}");
+        let alive = if refused { 4 } else { 5 };
+        assert_eq!(Arc::strong_count(&value), alive + 1);
+
+        // The same for a row that moves into the full table.
+        let (moved, refused) = refusing_after(granted, || world.insert(lone, Arc::clone(&value)));
+        assert_eq!(world.get::<Arc<()>>(lone).is_some(), moved.is_ok());
+        assert!(moved.is_ok() || refused);
+        for (i, e) in (0..).zip(&entities) {
+            assert_eq!(world.get::<B>(*e), Some(&B(i)));
+        }
+        world.insert(lone, Arc::clone(&value)).unwrap();
+        world.spawn_bundle((Arc::clone(&value), B(5))).unwrap();
+        assert_eq!(Arc::strong_count(&value), alive + 3);
+        drop(world);
+        assert_eq!(Arc::strong_count(&value), 1);
+    }
 }
